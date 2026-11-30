@@ -45,6 +45,7 @@
 #include "engine/Minus.h"
 #include "engine/MultiColumnJoin.h"
 #include "engine/NamedResultCache.h"
+#include "engine/NeuralPlanner.h"
 #include "engine/NeutralElementOperation.h"
 #include "engine/NeutralOptional.h"
 #include "engine/OptionalJoin.h"
@@ -1923,6 +1924,16 @@ SubtreePlanMatrix QueryPlanner::fillDpTab(const QueryPlanner::TripleGraph& tg,
     allowedJoinTreeSubsets_ =
         computeAllowedJoinTreeSubsets(tg, coveredNodes, filters);
     numJoinOrderConstrainedComponents_ += allowedJoinTreeSubsets_.has_value();
+    // EXPERIMENTAL: the learned planner chooses the join tree, the constrained
+    // dynamic program below then builds it.
+    ConnectedComponentPlanningInfo neuralInfo;
+    if (!allowedJoinTreeSubsets_.has_value() && replacementPlans.empty() &&
+        getRuntimeParameter<&RuntimeParameters::useNeuralPlanner_>()) {
+      allowedJoinTreeSubsets_ = computeNeuralJoinTreeSubsets(
+          tg, coveredNodes, filtersAndOptSubstitutes, neuralInfo);
+    }
+    const bool usesNeuralPlanner =
+        neuralInfo.algorithm_ == PlanningAlgorithm::NEURAL;
     size_t numConnectedSubgraphs = allowedJoinTreeSubsets_.has_value()
                                        ? allowedJoinTreeSubsets_->size()
                                        : countSubgraphs(g, filters, budget);
@@ -1968,12 +1979,16 @@ SubtreePlanMatrix QueryPlanner::fillDpTab(const QueryPlanner::TripleGraph& tg,
     addCandidates(std::invoke(impl, this, std::move(component),
                               filtersAndOptSubstitutes, textLimitVec, tg,
                               std::move(applicableReplacementPlans)));
-    planningInfo_.push_back(ConnectedComponentPlanningInfo{
-        useGreedyPlanning ? PlanningAlgorithm::GREEDY
-                          : PlanningAlgorithm::DYNAMIC_PROGRAMMING,
-        static_cast<size_t>(absl::popcount(coveredNodes)),
-        numConnectedSubgraphs, budget,
-        numCandidatePlans_ - numCandidatePlansBefore});
+    neuralInfo.algorithm_ = usesNeuralPlanner ? PlanningAlgorithm::NEURAL
+                            : useGreedyPlanning
+                                ? PlanningAlgorithm::GREEDY
+                                : PlanningAlgorithm::DYNAMIC_PROGRAMMING;
+    neuralInfo.numNodes_ = static_cast<size_t>(absl::popcount(coveredNodes));
+    neuralInfo.numConnectedSubgraphs_ = numConnectedSubgraphs;
+    neuralInfo.budget_ = budget;
+    neuralInfo.numCandidatePlans_ =
+        numCandidatePlans_ - numCandidatePlansBefore;
+    planningInfo_.push_back(neuralInfo);
     allowedJoinTreeSubsets_.reset();
     lastDpRowFromComponents.push_back(std::move(lastDpRow));
     checkCancellation();
@@ -3936,4 +3951,165 @@ void QueryPlanner::applyFiltersOfJoinTree(
     ql::ranges::copy(added, std::back_inserter(row));
     frontier = std::move(added);
   }
+}
+
+// _____________________________________________________________________________
+std::optional<ad_utility::HashSet<std::pair<uint64_t, uint64_t>>>
+QueryPlanner::computeNeuralJoinTreeSubsets(
+    const TripleGraph& tg, uint64_t coveredNodes,
+    const FiltersAndOptionalSubstitutes& filters,
+    ConnectedComponentPlanningInfo& info) const {
+  using qlever::neural::ComponentInput;
+  using qlever::neural::NeuralPlanner;
+  const std::string modelDir =
+      getRuntimeParameter<&RuntimeParameters::neuralPlannerModel_>();
+  if (modelDir.empty() || !NeuralPlanner::isAvailable()) {
+    AD_LOG_WARN << "The neural planner is enabled, but "
+                << (modelDir.empty() ? "`neural-planner-model` is not set"
+                                     : "QLever was built without ONNX Runtime")
+                << ", using the regular planner" << std::endl;
+    return std::nullopt;
+  }
+  // The planner handles components of plain triples with IRI or variable
+  // predicates (no text search, subqueries, OPTIONALs, special predicates,
+  // GRAPH variables), as in its training data.
+  if (tg._nodeMap.size() >= 64 || (coveredNodes >> tg._nodeMap.size()) != 0) {
+    return std::nullopt;
+  }
+  ComponentInput input;
+  std::vector<size_t> nodeIds;
+  ad_utility::HashSet<std::string> componentVariables;
+  for (uint64_t rest = coveredNodes; rest != 0; rest &= rest - 1) {
+    size_t id = absl::countr_zero(rest);
+    const TripleGraph::Node& node = *tg._nodeMap.at(id);
+    if (node.isTextNode()) {
+      return std::nullopt;
+    }
+    const SparqlTriple& triple = node.triple_;
+    std::string predicate;
+    if (auto var = triple.getPredicateVariable(); var.has_value()) {
+      predicate = var->name();
+    } else {
+      const auto& path = std::get<PropertyPath>(triple.p_);
+      if (!path.isIri()) {
+        return std::nullopt;
+      }
+      predicate = path.getIri().toStringRepresentation();
+      if (!ql::starts_with(predicate, "<http") ||
+          predicate.find("qlever.cs.uni-freiburg.de") != std::string::npos) {
+        return std::nullopt;
+      }
+    }
+    auto term = [](const TripleComponent& t) {
+      return t.isVariable() ? t.getVariable().name() : t.toString();
+    };
+    std::array<std::string, 3> terms{term(triple.s_), predicate,
+                                     term(triple.o_)};
+    ad_utility::HashSet<std::string> tripleVariables;
+    for (const auto& t : terms) {
+      if (ql::starts_with(t, "?") || ql::starts_with(t, "$")) {
+        tripleVariables.insert(t);
+        componentVariables.insert(t);
+      }
+    }
+    // A GRAPH variable is an extra variable of the node.
+    if (node._variables.size() != tripleVariables.size()) {
+      return std::nullopt;
+    }
+    input.triples_.push_back(std::move(terms));
+    nodeIds.push_back(id);
+  }
+  // The filters whose variables are all bound by the component.
+  std::vector<size_t> filterIds;
+  for (const auto& [i, filterAndSubstitute] :
+       ::ranges::views::enumerate(filters)) {
+    const auto& expression = filterAndSubstitute.filter_.expression_;
+    auto variables = expression.containedVariables();
+    if (variables.empty() ||
+        !ql::ranges::all_of(variables, [&](const Variable* v) {
+          return componentVariables.contains(v->name());
+        })) {
+      continue;
+    }
+    if (filterAndSubstitute.substitute_.has_value()) {
+      return std::nullopt;
+    }
+    // The model was trained on the expression without the parentheses of
+    // `FILTER(...)`.
+    std::string_view text =
+        absl::StripAsciiWhitespace(expression.getDescriptor());
+    if (text.size() >= 2 && text.front() == '(' && text.back() == ')') {
+      int depth = 0;
+      bool enclosing = true;
+      for (size_t c = 0; c + 1 < text.size(); ++c) {
+        depth += text[c] == '(' ? 1 : text[c] == ')' ? -1 : 0;
+        if (depth == 0) {
+          enclosing = false;
+          break;
+        }
+      }
+      if (enclosing) {
+        text = absl::StripAsciiWhitespace(text.substr(1, text.size() - 2));
+      }
+    }
+    ComponentInput::Filter filter{std::string{text}, {}};
+    for (const Variable* v : variables) {
+      filter.variables_.push_back(v->name());
+    }
+    input.filters_.push_back(std::move(filter));
+    filterIds.push_back(i);
+  }
+
+  std::optional<qlever::neural::ComponentPlan> plan;
+  try {
+    auto planner = NeuralPlanner::get(
+        modelDir,
+        getRuntimeParameter<&RuntimeParameters::neuralPlannerNumThreads_>());
+    plan = planner->plan(input);
+  } catch (const std::exception& e) {
+    AD_LOG_WARN << "The neural planner failed (" << e.what()
+                << "), using the regular planner" << std::endl;
+    return std::nullopt;
+  }
+  if (!plan.has_value()) {
+    AD_LOG_DEBUG << "The neural planner does not handle this component ("
+                 << input.triples_.size() << " triples, "
+                 << input.filters_.size() << " filters)" << std::endl;
+    return std::nullopt;
+  }
+  auto toNodes = [&](uint64_t triples) {
+    uint64_t result = 0;
+    for (; triples != 0; triples &= triples - 1) {
+      result |= uint64_t{1} << nodeIds[absl::countr_zero(triples)];
+    }
+    return result;
+  };
+  auto toFilters = [&](uint64_t local) {
+    uint64_t result = 0;
+    for (; local != 0; local &= local - 1) {
+      result |= uint64_t{1} << filterIds[absl::countr_zero(local)];
+    }
+    return result;
+  };
+  ad_utility::HashSet<std::pair<uint64_t, uint64_t>> allowed;
+  for (size_t id : nodeIds) {
+    allowed.emplace(uint64_t{1} << id, 0);
+  }
+  for (const auto& [triples, localFilters] : plan->groups_) {
+    allowed.emplace(toNodes(triples), toFilters(localFilters));
+    info.neuralJoinTree_.emplace_back(toNodes(triples),
+                                      toFilters(localFilters));
+  }
+  info.algorithm_ = PlanningAlgorithm::NEURAL;
+  info.neuralNumGroups_ = plan->numGroups_;
+  info.neuralNumSteps_ = plan->numTransitions_;
+  info.neuralPlanningTimeMicroseconds_ =
+      static_cast<size_t>(plan->planningTime_.count());
+  info.neuralModelTimeMicroseconds_ =
+      static_cast<size_t>(plan->modelTime_.count());
+  AD_LOG_INFO << "Neural planner: " << input.triples_.size() << " triples, "
+              << input.filters_.size() << " filters, " << plan->numGroups_
+              << " groups, " << plan->numTransitions_ << " steps, "
+              << plan->planningTime_.count() / 1000.0 << " ms" << std::endl;
+  return allowed;
 }

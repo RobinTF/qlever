@@ -245,6 +245,13 @@ void to_json(nlohmann::ordered_json& j,
       {"num_connected_subgraphs", info.numConnectedSubgraphs_},
       {"budget", info.budget_},
       {"num_candidate_plans", info.numCandidatePlans_}};
+  if (info.algorithm_ == PlanningAlgorithm::NEURAL) {
+    j["neural_num_groups"] = info.neuralNumGroups_;
+    j["neural_num_steps"] = info.neuralNumSteps_;
+    j["neural_planning_time_us"] = info.neuralPlanningTimeMicroseconds_;
+    j["neural_model_time_us"] = info.neuralModelTimeMicroseconds_;
+    j["neural_join_tree"] = info.neuralJoinTree_;
+  }
 }
 
 // __________________________________________________________________________

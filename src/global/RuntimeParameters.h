@@ -180,6 +180,15 @@ struct RuntimeParameters {
   // prefilter-free baseline, or for debugging, as wrong results may be
   // related to the `PrefilterExpression`s.
   Bool enablePrefilterOnIndexScans_{true, "enable-prefilter-on-index-scans"};
+  // EXPERIMENTAL: plan the join order of each connected component of triples
+  // and filters with the learned planner (see `NeuralPlanner`), if the
+  // component qualifies (only triples with IRI predicates and small enough).
+  // QLever still chooses the permutations, sorts and join algorithms.
+  Bool useNeuralPlanner_{false, "use-neural-planner"};
+  // The directory with the neural planner's model (see `NeuralPlanner::get`).
+  String neuralPlannerModel_{"", "neural-planner-model"};
+  // The number of threads of the neural planner's model inference.
+  SizeT neuralPlannerNumThreads_{4, "neural-planner-num-threads"};
   // The maximum number of threads to be used by the spatial join algorithms.
   SizeT spatialJoinMaxNumThreads_{8, "spatial-join-max-num-threads"};
   // The maximum number of tasks of the parallel counting loops of the pattern

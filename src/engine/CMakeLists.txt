@@ -21,8 +21,24 @@ add_library(engine
         ConstructTemplatePreprocessor.cpp ConstructTripleInstantiator.cpp ConstructBatchEvaluator.cpp
         ConstructDeduplicator.cpp MaterializedViewsQueryAnalysis.cpp
         MaterializedViewsPatternMatcher.cpp UpdateMetadata.cpp ExternalValues.cpp
-        DistinctGraphs.cpp)
+        DistinctGraphs.cpp NeuralPlanner.cpp)
 add_subdirectory(spatialJoinAlgorithms)
+
+# EXPERIMENTAL: the neural query planner (`NeuralPlanner.cpp`) runs its model
+# with ONNX Runtime. Set `QLEVER_NEURAL_PLANNER_ONNXRUNTIME` to a directory with
+# `include/onnxruntime_cxx_api.h` and `lib/libonnxruntime.so` to enable it.
+# Only `NeuralPlanner.cpp` sees the ONNX Runtime headers, so the precompiled
+# header of `engine` stays unchanged.
+set(QLEVER_NEURAL_PLANNER_ONNXRUNTIME "" CACHE PATH
+    "ONNX Runtime directory for the experimental neural query planner")
+if (QLEVER_NEURAL_PLANNER_ONNXRUNTIME)
+    set_source_files_properties(NeuralPlanner.cpp PROPERTIES
+            COMPILE_DEFINITIONS QLEVER_HAS_ONNXRUNTIME
+            INCLUDE_DIRECTORIES "${QLEVER_NEURAL_PLANNER_ONNXRUNTIME}/include"
+            SKIP_PRECOMPILE_HEADERS ON)
+    target_link_libraries(engine PUBLIC
+            "${QLEVER_NEURAL_PLANNER_ONNXRUNTIME}/lib/libonnxruntime.so")
+endif ()
 add_subdirectory(binaryExport)
 
 # `Boost::program_options` is not used inside `engine` itself, but the

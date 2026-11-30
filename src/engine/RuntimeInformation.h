@@ -160,11 +160,13 @@ class RuntimeInformation {
 
 // The two algorithms of the query planner for a connected component of a query
 // graph.
-enum class PlanningAlgorithm { GREEDY, DYNAMIC_PROGRAMMING };
+// EXPERIMENTAL: `NEURAL` is the learned planner (see `NeuralPlanner`).
+enum class PlanningAlgorithm { GREEDY, DYNAMIC_PROGRAMMING, NEURAL };
 NLOHMANN_JSON_SERIALIZE_ENUM(PlanningAlgorithm,
                              {{PlanningAlgorithm::GREEDY, "greedy"},
                               {PlanningAlgorithm::DYNAMIC_PROGRAMMING,
-                               "dynamic-programming"}})
+                               "dynamic-programming"},
+                              {PlanningAlgorithm::NEURAL, "neural"}})
 
 // How the query planner planned one connected component of a query graph, that
 // is, of a set of triples (and filters) of one group graph pattern that are
@@ -185,6 +187,14 @@ struct ConnectedComponentPlanningInfo {
   // the component, before the pruning that keeps only the cheapest plan per
   // set of nodes and sort order.
   size_t numCandidatePlans_ = 0;
+  // EXPERIMENTAL, for the `NEURAL` algorithm: the size of its search space
+  // (groups and steps) and the time it took, in microseconds.
+  size_t neuralNumGroups_ = 0;
+  size_t neuralNumSteps_ = 0;
+  size_t neuralPlanningTimeMicroseconds_ = 0;
+  size_t neuralModelTimeMicroseconds_ = 0;
+  // The groups of the chosen join tree as (node ids, filter ids) bit sets.
+  std::vector<std::pair<uint64_t, uint64_t>> neuralJoinTree_;
 
   // Output as json, see `QueryPlanningInfo`.
   friend void to_json(nlohmann::ordered_json& j,

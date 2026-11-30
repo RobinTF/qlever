@@ -53,6 +53,9 @@ RuntimeParameters::RuntimeParameters() {
   add(divisionByZeroIsUndef_);
   add(throwOnInvalidWkt_);
   add(enablePrefilterOnIndexScans_);
+  add(useNeuralPlanner_);
+  add(neuralPlannerModel_);
+  add(neuralPlannerNumThreads_);
   add(spatialJoinMaxNumThreads_);
   add(patternTrickNumTasksInFlight_);
   add(sortNumTasksInFlight_);

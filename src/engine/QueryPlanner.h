@@ -365,6 +365,15 @@ class QueryPlanner {
   void applyFiltersOfJoinTree(
       SubtreePlanVec& row, const FiltersAndOptionalSubstitutes& filters) const;
 
+  // EXPERIMENTAL: the join tree that the neural planner chooses for the
+  // connected component with the given nodes, as `allowedJoinTreeSubsets_`,
+  // or `std::nullopt` if it does not handle the component (see
+  // `RuntimeParameters::useNeuralPlanner_`). Sets the neural fields of `info`.
+  std::optional<ad_utility::HashSet<std::pair<uint64_t, uint64_t>>>
+  computeNeuralJoinTreeSubsets(const TripleGraph& tg, uint64_t coveredNodes,
+                               const FiltersAndOptionalSubstitutes& filters,
+                               ConnectedComponentPlanningInfo& info) const;
+
   // Remove the plans from `row` that are not allowed by
   // `allowedJoinTreeSubsets_` (no-op if it is not set).
   void restrictToJoinTree(SubtreePlanVec& row) const;
