@@ -267,6 +267,33 @@ class QueryPlanner {
 
   void setEnablePatternTrick(bool enablePatternTrick);
 
+  // EXPERIMENTAL (learned-planner experiments): one node of a join tree, given
+  // by the triples (`"s p o"`, see `joinTreeTripleKey`) and the filter
+  // expressions (whitespace removed) that the node's result covers.
+  struct JoinTreeNode {
+    std::vector<std::string> triples_;
+    std::vector<std::string> filters_;
+  };
+
+  // EXPERIMENTAL: restrict the planning of every connected component whose
+  // triples are all covered by the root of `joinTree` to the subsets in
+  // `joinTree`, using the DP planner regardless of the budget. QLever still
+  // chooses the permutations, sorts and join algorithms.
+  void setJoinOrderConstraint(std::vector<JoinTreeNode> joinTree) {
+    joinOrderConstraint_ = std::move(joinTree);
+  }
+
+  // EXPERIMENTAL: the number of connected components that were planned with
+  // the join-order constraint.
+  size_t numJoinOrderConstrainedComponents() const {
+    return numJoinOrderConstrainedComponents_;
+  }
+
+  // The key of a triple that `JoinTreeNode::triples_` is matched against: the
+  // subject, predicate and object, separated by a space. A language tag that
+  // the planner folded into the predicate (`@en@<p>`) is removed.
+  static std::string joinTreeTripleKey(const SparqlTriple& triple);
+
   // How each connected component of the query graph was planned, in the order
   // in which they were planned (see `ConnectedComponentPlanningInfo`).
   const std::vector<ConnectedComponentPlanningInfo>& planningInfo() const {
@@ -316,6 +343,31 @@ class QueryPlanner {
   // `numCandidatePlans_` of `planningInfo_`. It is `mutable` because `merge`
   // and the functions that call it are `const`.
   mutable size_t numCandidatePlans_ = 0;
+
+  // See `setJoinOrderConstraint`.
+  std::optional<std::vector<JoinTreeNode>> joinOrderConstraint_;
+  size_t numJoinOrderConstrainedComponents_ = 0;
+
+  // The (node ids, filter ids) of the plans that the DP planner may keep for
+  // the connected component that is currently planned, or `std::nullopt` if
+  // it is not constrained.
+  std::optional<ad_utility::HashSet<std::pair<uint64_t, uint64_t>>>
+      allowedJoinTreeSubsets_;
+
+  // Compute `allowedJoinTreeSubsets_` for the connected component with the
+  // given nodes. Return `std::nullopt` if the constraint does not cover it.
+  std::optional<ad_utility::HashSet<std::pair<uint64_t, uint64_t>>>
+  computeAllowedJoinTreeSubsets(const TripleGraph& tg, uint64_t coveredNodes,
+                                const std::vector<SparqlFilter>& filters) const;
+
+  // Restrict `row` to the join tree and add the plans with the filters that
+  // the join tree applies to them (possibly several per plan).
+  void applyFiltersOfJoinTree(
+      SubtreePlanVec& row, const FiltersAndOptionalSubstitutes& filters) const;
+
+  // Remove the plans from `row` that are not allowed by
+  // `allowedJoinTreeSubsets_` (no-op if it is not set).
+  void restrictToJoinTree(SubtreePlanVec& row) const;
 
   SubtreePlanVec optimize(ParsedQuery::GraphPattern* rootPattern);
 

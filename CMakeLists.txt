@@ -1070,6 +1070,10 @@ if (NOT EMSCRIPTEN)
     add_executable(LibQLeverExample src/libqlever/LibQLeverExample.cpp)
     qlever_target_link_libraries(LibQLeverExample sparqlParser engine qlever_util index qlever)
 
+    # EXPERIMENTAL: driver for the learned-planner experiments.
+    add_executable(PlanExperimentMain src/libqlever/PlanExperimentMain.cpp)
+    qlever_target_link_libraries(PlanExperimentMain sparqlParser engine qlever_util index qlever)
+
     add_executable(VocabularyMergerMain src/VocabularyMergerMain.cpp)
     qlever_target_link_libraries(VocabularyMergerMain index sparqlParser vocabulary Boost::program_options ${CMAKE_THREAD_LIBS_INIT})
 

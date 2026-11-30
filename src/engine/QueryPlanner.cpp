@@ -13,7 +13,9 @@
 #include "engine/QueryPlanner.h"
 
 #include <absl/numeric/bits.h>
+#include <absl/strings/ascii.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_join.h>
 #include <absl/strings/str_split.h>
 
 #include <memory>
@@ -1635,7 +1637,11 @@ SubtreePlanVec QueryPlanner::runDynamicProgrammingOnConnectedComponent(
   for (size_t k = 2; k <= numSeeds; ++k) {
     AD_LOG_TRACE << "Producing plans that unite " << k << " triples."
                  << std::endl;
-    applyFiltersIfPossible<FilterMode::KeepUnfiltered>(dpTab.back(), filters);
+    if (allowedJoinTreeSubsets_.has_value()) {
+      applyFiltersOfJoinTree(dpTab.back(), filters);
+    } else {
+      applyFiltersIfPossible<FilterMode::KeepUnfiltered>(dpTab.back(), filters);
+    }
     applyTextLimitsIfPossible(dpTab.back(), textLimits, false);
     dpTab.emplace_back(allocator());
 
@@ -1650,11 +1656,12 @@ SubtreePlanVec QueryPlanner::runDynamicProgrammingOnConnectedComponent(
     for (size_t i = 1; i * 2 <= k; ++i) {
       checkCancellation();
       auto newPlans = merge(dpTab[i - 1], dpTab[k - i - 1], tg);
+      restrictToJoinTree(newPlans);
       extendDpRow(newPlans);
     }
     // As we only passed in connected components, we expect the result to always
-    // be nonempty.
-    AD_CORRECTNESS_CHECK(!dpRow.empty());
+    // be nonempty, unless the join tree has no node with `k` triples.
+    AD_CORRECTNESS_CHECK(!dpRow.empty() || allowedJoinTreeSubsets_.has_value());
     // If we have replacement plans for this round, we add them now, s.t. the
     // next level can make use of them.
     if (replacementPlans.size() > k - 1) {
@@ -1663,6 +1670,9 @@ SubtreePlanVec QueryPlanner::runDynamicProgrammingOnConnectedComponent(
     checkCancellation();
   }
   auto& result = dpTab.back();
+  AD_CORRECTNESS_CHECK(!result.empty(),
+                       "The join-order constraint left no plan for the whole "
+                       "connected component");
   // Apply enforced filter substitutes (currently `SpatialJoin` with a
   // fixed-value side) to every final plan that still lacks them. These are
   // the plans that kept the unfiltered side in the `KeepUnfiltered` rounds
@@ -1910,8 +1920,14 @@ SubtreePlanMatrix QueryPlanner::fillDpTab(const QueryPlanner::TripleGraph& tg,
 
     const size_t budget =
         getRuntimeParameter<&RuntimeParameters::queryPlanningBudget_>();
-    size_t numConnectedSubgraphs = countSubgraphs(g, filters, budget);
-    bool useGreedyPlanning = numConnectedSubgraphs > budget;
+    allowedJoinTreeSubsets_ =
+        computeAllowedJoinTreeSubsets(tg, coveredNodes, filters);
+    numJoinOrderConstrainedComponents_ += allowedJoinTreeSubsets_.has_value();
+    size_t numConnectedSubgraphs = allowedJoinTreeSubsets_.has_value()
+                                       ? allowedJoinTreeSubsets_->size()
+                                       : countSubgraphs(g, filters, budget);
+    bool useGreedyPlanning =
+        !allowedJoinTreeSubsets_.has_value() && numConnectedSubgraphs > budget;
     size_t numCandidatePlansBefore = numCandidatePlans_;
     if (useGreedyPlanning) {
       AD_LOG_INFO
@@ -1958,6 +1974,7 @@ SubtreePlanMatrix QueryPlanner::fillDpTab(const QueryPlanner::TripleGraph& tg,
         static_cast<size_t>(absl::popcount(coveredNodes)),
         numConnectedSubgraphs, budget,
         numCandidatePlans_ - numCandidatePlansBefore});
+    allowedJoinTreeSubsets_.reset();
     lastDpRowFromComponents.push_back(std::move(lastDpRow));
     checkCancellation();
   }
@@ -3785,5 +3802,138 @@ void QueryPlanner::prepareReplacementPlansForGreedyPlanner(
     for (auto& plan : plans) {
       connectedComponent.push_back(std::move(plan));
     }
+  }
+}
+
+// _____________________________________________________________________________
+std::string QueryPlanner::joinTreeTripleKey(const SparqlTriple& triple) {
+  std::string p =
+      std::visit(ad_utility::OverloadCallOperator{
+                     [](const Variable& var) { return var.name(); },
+                     [](const PropertyPath& path) { return path.asString(); }},
+                 triple.p_);
+  // Remove a language tag that was folded into the predicate (`@en@<p>`).
+  if (p.size() > 1 && p.front() == '@') {
+    if (auto end = p.find('@', 1); end != std::string::npos) {
+      p = p.substr(end + 1);
+    }
+  }
+  return absl::StrCat(triple.s_.toString(), " ", p, " ", triple.o_.toString());
+}
+
+// _____________________________________________________________________________
+std::optional<ad_utility::HashSet<std::pair<uint64_t, uint64_t>>>
+QueryPlanner::computeAllowedJoinTreeSubsets(
+    const TripleGraph& tg, uint64_t coveredNodes,
+    const std::vector<SparqlFilter>& filters) const {
+  if (!joinOrderConstraint_.has_value()) {
+    return std::nullopt;
+  }
+  // Remove whitespace and parentheses around the whole expression, so that
+  // `FILTER(x < 1)` and `FILTER (x<1)` match `x < 1`.
+  auto stripWhitespace = [](std::string_view str) {
+    std::string result;
+    ql::ranges::copy_if(str, std::back_inserter(result),
+                        [](char c) { return !absl::ascii_isspace(c); });
+    auto enclosedInParentheses = [](std::string_view expr) {
+      if (expr.size() < 2 || expr.front() != '(' || expr.back() != ')') {
+        return false;
+      }
+      int depth = 0;
+      for (size_t i = 0; i + 1 < expr.size(); ++i) {
+        depth += expr[i] == '(' ? 1 : expr[i] == ')' ? -1 : 0;
+        if (depth == 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+    while (enclosedInParentheses(result)) {
+      result = result.substr(1, result.size() - 2);
+    }
+    return result;
+  };
+  ad_utility::HashMap<std::string, uint64_t> nodeIds;
+  for (const auto& node : tg._nodeStorage) {
+    if ((coveredNodes >> node.id_) & 1) {
+      nodeIds[joinTreeTripleKey(node.triple_)] |= uint64_t{1} << node.id_;
+    }
+  }
+  ad_utility::HashMap<std::string, uint64_t> filterIds;
+  for (const auto& [i, filter] : ::ranges::views::enumerate(filters)) {
+    filterIds[stripWhitespace(filter.expression_.getDescriptor())] |=
+        uint64_t{1} << i;
+  }
+  ad_utility::HashSet<std::pair<uint64_t, uint64_t>> allowed;
+  bool coversComponent = false;
+  for (const auto& treeNode : joinOrderConstraint_.value()) {
+    uint64_t nodes = 0;
+    bool inComponent = true;
+    for (const auto& triple : treeNode.triples_) {
+      auto it = nodeIds.find(triple);
+      if (it == nodeIds.end()) {
+        inComponent = false;
+        break;
+      }
+      nodes |= it->second;
+    }
+    if (!inComponent) {
+      continue;
+    }
+    // Filters that are not part of this group (e.g. a `LANG` filter that was
+    // folded into a scan) are ignored.
+    uint64_t filterMask = 0;
+    for (const auto& filter : treeNode.filters_) {
+      if (auto it = filterIds.find(stripWhitespace(filter));
+          it != filterIds.end()) {
+        filterMask |= it->second;
+      } else {
+        AD_LOG_WARN << "Join-order constraint: filter \"" << filter
+                    << "\" is not one of the filters of this group: "
+                    << absl::StrJoin(filterIds | ql::views::keys, ", ")
+                    << std::endl;
+      }
+    }
+    allowed.emplace(nodes, filterMask);
+    coversComponent |= nodes == coveredNodes;
+  }
+  if (!coversComponent) {
+    AD_LOG_WARN << "Join-order constraint does not cover a connected "
+                   "component, planning it without the constraint"
+                << std::endl;
+    return std::nullopt;
+  }
+  return allowed;
+}
+
+// _____________________________________________________________________________
+void QueryPlanner::restrictToJoinTree(SubtreePlanVec& row) const {
+  if (!allowedJoinTreeSubsets_.has_value()) {
+    return;
+  }
+  ql::erase_if(row, [this](const SubtreePlan& plan) {
+    return !allowedJoinTreeSubsets_->contains(
+        {plan._idsOfIncludedNodes, plan._idsOfIncludedFilters});
+  });
+}
+
+// _____________________________________________________________________________
+void QueryPlanner::applyFiltersOfJoinTree(
+    SubtreePlanVec& row, const FiltersAndOptionalSubstitutes& filters) const {
+  // `applyFiltersIfPossible` applies each filter to the plans that are passed
+  // in, but not to the plans it creates. Apply it again to the newly created
+  // plans until the join tree allows no more, so that a tree can apply several
+  // filters to the same group.
+  restrictToJoinTree(row);
+  SubtreePlanVec frontier = row;
+  while (!frontier.empty()) {
+    const size_t numBefore = frontier.size();
+    applyFiltersIfPossible<FilterMode::KeepUnfiltered>(frontier, filters);
+    SubtreePlanVec added{allocator()};
+    ql::ranges::move(frontier | ql::views::drop(numBefore),
+                     std::back_inserter(added));
+    restrictToJoinTree(added);
+    ql::ranges::copy(added, std::back_inserter(row));
+    frontier = std::move(added);
   }
 }
