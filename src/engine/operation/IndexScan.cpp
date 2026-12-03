@@ -15,6 +15,7 @@
 #include "engine/MaterializedViews.h"
 #include "engine/QueryExecutionTree.h"
 #include "engine/VariableToColumnMap.h"
+#include "global/RuntimeParameters.h"
 #include "index/IndexImpl.h"
 #include "index/TripleComponentConversions.h"
 #include "util/Exception.h"
@@ -484,6 +485,23 @@ IdTable IndexScan::materializedIndexScan() const {
 // _____________________________________________________________________________
 Result IndexScan::computeResult(bool requestLaziness) {
   AD_LOG_DEBUG << "IndexScan result computation...\n";
+  // A materialized scan ignores the filter, as the join side would have to be
+  // buffered completely.
+  if (auto filter = std::exchange(runtimeJoinFilter_, nullptr);
+      filter && requestLaziness) {
+    if (auto metaBlocks = getMetadataForScan();
+        metaBlocks.has_value() &&
+        filter->tryAttachScan(std::move(metaBlocks.value()))) {
+      runtimeInfo().addDetail("runtime-join-filter", true);
+      if (auto column = filter->materializedJoinColumn()) {
+        return {lazyScanWithRuntimeInfo(
+                    lazyScanForJoinOfColumnWithScan(column.value()), true),
+                resultSortedOn()};
+      }
+      return {createPrefilteredIndexScanSide(std::move(filter), true),
+              resultSortedOn()};
+    }
+  }
   if (requestLaziness) {
     return {chunkedIndexScan(), resultSortedOn()};
   }
@@ -844,11 +862,13 @@ IndexScan::lazyScanForJoinOfColumnWithScan(ConstIdColumnRef joinColumn) const {
 // _____________________________________________________________________________
 void IndexScan::updateRuntimeInfoForLazyScan(
     const LazyScanMetadata& metadata,
-    RuntimeInformation::SendPriority sendPriority) {
+    RuntimeInformation::SendPriority sendPriority, bool onlyDetails) {
   auto& rti = runtimeInfo();
-  rti.status_ = RuntimeInformation::Status::lazilyMaterializedInProgress;
-  rti.numRows_ = metadata.numElementsYielded_;
-  rti.totalTime_ = metadata.blockingTime_;
+  if (!onlyDetails) {
+    rti.status_ = RuntimeInformation::Status::lazilyMaterializedInProgress;
+    rti.numRows_ = metadata.numElementsYielded_;
+    rti.totalTime_ = metadata.blockingTime_;
+  }
   rti.addDetail("num-blocks-read", metadata.numBlocksRead_);
   rti.addDetail("num-blocks-all", metadata.numBlocksAll_);
   rti.addDetail("num-elements-read", metadata.numElementsRead_);
@@ -867,236 +887,25 @@ void IndexScan::updateRuntimeInfoForLazyScan(
   signalQueryUpdate(sendPriority);
 }
 
-// Store a Generator and its corresponding iterator as well as unconsumed values
-// resulting from the generator.
-struct IndexScan::SharedGeneratorState {
-  // The generator that yields the tables to be joined with the index scan.
-  Result::LazyResult generator_;
-  // The column index of the join column in the tables yielded by the generator.
-  ColumnIndex joinColumn_;
-  // Metadata and blocks of this index scan.
-  Permutation::MetadataAndBlocks metaBlocks_;
-  // If true, filter the join side (skip non-matching inputs). If false, pass
-  // through all inputs even if they don't match any blocks.
-  bool filterJoinSide_ = true;
-  // The iterator of the generator that is currently being consumed.
-  std::optional<Result::LazyResult::iterator> iterator_ = std::nullopt;
-  // Values returned by the generator that have not been re-yielded yet.
-  // Typically we expect only 3 or less values to be prefetched (this is an
-  // implementation detail of `BlockZipperJoinImpl`).
-  using PrefetchStorage = absl::InlinedVector<Result::IdTableVocabPair, 3>;
-  PrefetchStorage prefetchedValues_{};
-  // Metadata of blocks that still need to be read.
-  std::vector<CompressedBlockMetadata> pendingBlocks_{};
-  // The join column entry in the last block that has already been fetched.
-  std::optional<Id> lastEntryInBlocks_ = std::nullopt;
-  // Indicates if the generator has yielded any undefined values.
-  bool hasUndef_ = false;
-  // Indicates if the generator has been fully consumed.
-
-  // Note: If the scan side is completely exhausted, we still might see
-  // matching blocks from the join side that match a previously yielded block
-  // from the scan side, hence the necessity of the `ScanExhausted` status.
-  enum struct Status { Running, ScanSideExhausted, BothSidesExhausted };
-  Status status_ = Status::Running;
-
-  // Advance the `iterator` to the next non-empty table. Set `hasUndef_` to true
-  // if the first table is undefined. Also set `status_` to `Exhausted` if the
-  // generator has been fully consumed.
-  void advanceInputToNextNonEmptyTable() {
-    bool firstStep = !iterator_.has_value();
-    if (iterator_.has_value()) {
-      ++iterator_.value();
-    } else {
-      iterator_ = generator_.begin();
-    }
-    auto& iterator = iterator_.value();
-    iterator = ql::ranges::find_if(
-        iterator, generator_.end(),
-        [](const auto& pair) { return !pair.idTable_.empty(); });
-    bool foundNonEmptyTable = iterator_ != generator_.end();
-    if (!foundNonEmptyTable) {
-      status_ = Status::BothSidesExhausted;
-    }
-    // Set the undef flag if the first table is undefined.
-    if (firstStep) {
-      hasUndef_ = foundNonEmptyTable &&
-                  iterator->idTable_.at(0, joinColumn_).isUndefined();
-    }
-  }
-
-  // If (in the case of the join side not being filtered), the buffer for tables
-  // from the join side grows too large, find a dummy block (a block from the
-  // index scan, that might match nothing on the join side) to the result. This
-  // is used in `fetch()` to enforce the invariant, that it always returns with
-  // nonempty next values for both the join and scan side.
-  void pushDummyBlockIfBufferTooLarge() {
-    constexpr int maxBufferSize = 5;
-    if (prefetchedValues_.size() <= maxBufferSize) {
-      return;
-    }
-    // Find the last value in the join column of the last prefetched table.
-    const auto& lastPrefetched = prefetchedValues_.back();
-    auto lastJoinColumn = lastPrefetched.idTable_.getColumn(joinColumn_);
-    AD_CORRECTNESS_CHECK(!lastJoinColumn.empty());
-    Id lastValue = lastJoinColumn.back();
-    const auto& metaBlockView = metaBlocks_.getBlockMetadataView();
-
-    // If there are no more blocks left in the index scan, we can't push a
-    // dummy block. This should never happen, as `pushDummyBlock...` is never
-    // called under these conditions.
-    AD_CORRECTNESS_CHECK(!ql::ranges::empty(metaBlockView));
-
-    const auto& block = *metaBlockView.begin();
-    AD_CORRECTNESS_CHECK(CompressedRelationReader::getRelevantIdFromTriple(
-                             block.firstTriple_, metaBlocks_) > lastValue);
-    // Found a suitable block, add it to pendingBlocks.
-    pendingBlocks_.push_back(block);
-    lastEntryInBlocks_ = CompressedRelationReader::getRelevantIdFromTriple(
-        block.lastTriple_, metaBlocks_);
-    metaBlocks_.removePrefix(1);
-  }
-
-  // Consume the next non-empty table from the generator and calculate the next
-  // matching blocks from the index scan. This function guarantees that after
-  // it returns, both `prefetchedValues` and `pendingBlocks` contain at least
-  // one element.
-  void fetch() {
-    while (prefetchedValues_.empty() ||
-           (pendingBlocks_.empty() && status_ == Status::Running)) {
-      advanceInputToNextNonEmptyTable();
-      if (status_ == Status::BothSidesExhausted) {
-        return;
-      }
-      auto& idTable = iterator_.value()->idTable_;
-      auto joinColumn = idTable.getColumn(joinColumn_);
-      AD_EXPENSIVE_CHECK(ql::ranges::is_sorted(joinColumn));
-      AD_CORRECTNESS_CHECK(!joinColumn.empty());
-      // Skip processing for undef case, it will be handled differently
-      if (hasUndef_) {
-        return;
-      }
-      AD_CORRECTNESS_CHECK(!joinColumn[0].isUndefined());
-      auto [newBlocks, numBlocksCompletelyHandled] =
-          CompressedRelationReader::getBlocksForJoin(joinColumn, metaBlocks_);
-      // The first `numBlocksCompletelyHandled` are either contained in
-      // `newBlocks` or can never match any entry that is larger than the
-      // entries in `joinColumn` and thus can be ignored from now on.
-      metaBlocks_.removePrefix(numBlocksCompletelyHandled);
-
-      const bool newBlockWasFound = !newBlocks.empty();
-      const bool joinColumnMatchesPreviouslyYieldedBlock =
-          joinColumn[0] <= lastEntryInBlocks_.value_or(Id::makeUndefined());
-
-      bool joinSideMatches =
-          newBlockWasFound || joinColumnMatchesPreviouslyYieldedBlock;
-      bool joinSideBlockWillBeYielded = !filterJoinSide_ || joinSideMatches;
-      bool scanSideExhausted = metaBlocks_.blockMetadata_.empty();
-
-      if (newBlockWasFound) {
-        lastEntryInBlocks_ = CompressedRelationReader::getRelevantIdFromTriple(
-            newBlocks.back().lastTriple_, metaBlocks_);
-        ql::ranges::move(newBlocks, std::back_inserter(pendingBlocks_));
-      }
-      if (joinSideBlockWillBeYielded) {
-        prefetchedValues_.push_back(std::move(*iterator_.value()));
-      }
-
-      if (scanSideExhausted) {
-        // The `!joinSideMatches` condition is important, because following
-        // `joinColumns` from the join side might still match the last block
-        // that we previously have yielded. Note: If we don't filter the join
-        // side, then its remaining elements still have to be yielded, but this
-        // is done by the generator for the join side.
-        if (!joinSideMatches) {
-          status_ = Status::BothSidesExhausted;
-          return;
-        }
-        status_ = Status::ScanSideExhausted;
-      }
-
-      if (!newBlockWasFound && joinSideBlockWillBeYielded &&
-          !scanSideExhausted) {
-        pushDummyBlockIfBufferTooLarge();
-      }
-    }
-  }
-
-  // Check if there are any undefined values yielded by the original generator.
-  // If the generator hasn't been started to get consumed, this will start it.
-  bool hasUndef() {
-    if (!iterator_.has_value()) {
-      fetch();
-    }
-    return hasUndef_;
-  }
-};
-
 // _____________________________________________________________________________
-Result::LazyResult IndexScan::createPrefilteredJoinSide(
-    std::shared_ptr<SharedGeneratorState> innerState) {
-  using LoopControl = ad_utility::LoopControl<Result::IdTableVocabPair>;
-
-  auto range = ad_utility::InputRangeFromLoopControlGet{
-      [state = std::move(innerState)]() mutable {
-        // Handle UNDEF case: pass through remaining input
-        if (state->hasUndef()) {
-          if (!state->iterator_.has_value()) {
-            state->iterator_ = state->generator_.begin();
-          }
-          return LoopControl::breakWithYieldAll(ql::ranges::subrange(
-              state->iterator_.value(), state->generator_.end()));
-        }
-
-        auto& prefetched = state->prefetchedValues_;
-
-        if (prefetched.empty() &&
-            state->status_ !=
-                SharedGeneratorState::Status::BothSidesExhausted) {
-          state->fetch();
-        }
-
-        if (prefetched.empty()) {
-          AD_CORRECTNESS_CHECK(
-              state->status_ ==
-              SharedGeneratorState::Status::BothSidesExhausted);
-          // If not filtering join side, yield all remaining elements.
-          AD_CORRECTNESS_CHECK(state->iterator_.has_value());
-          auto it = state->iterator_.value();
-          if (!state->filterJoinSide_ && it != state->generator_.end()) {
-            // Advance the iterator past the last value we already yielded.
-            ++it;
-            return LoopControl::breakWithYieldAll(
-                ql::ranges::subrange(it, state->generator_.end()) |
-                ql::views::filter(
-                    [](const auto& block) { return !block.idTable_.empty(); }));
-          } else {
-            return LoopControl::makeBreak();
-          }
-        }
-
-        // Make a defensive copy of the values to avoid modification during
-        // iteration when yielding.
-        auto copy = std::move(prefetched);
-        prefetched.clear();
-
-        // Yield all the newly found values
-        return LoopControl::yieldAll(std::move(copy));
-      }};
-  return Result::LazyResult{std::move(range)};
+Result::LazyResult IndexScan::chunkedIndexScanWithRuntimeInfo(
+    size_t numBlocksAll, bool onlyDetails) {
+  auto scan = getLazyScan();
+  scan.details().numBlocksAll_ = numBlocksAll;
+  return lazyScanWithRuntimeInfo(std::move(scan), onlyDetails);
 }
 
 // _____________________________________________________________________________
-Result::LazyResult IndexScan::chunkedIndexScanWithRuntimeInfo(
-    size_t numBlocksAll) {
+Result::LazyResult IndexScan::lazyScanWithRuntimeInfo(
+    CompressedRelationReader::IdTableGeneratorInputRange lazyScan,
+    bool onlyDetails) {
   using enum RuntimeInformation::SendPriority;
   auto scan = makeShared<CompressedRelationReader::IdTableGeneratorInputRange>(
-      getLazyScan());
-  scan->details().numBlocksAll_ = numBlocksAll;
-  updateRuntimeInfoForLazyScan(scan->details(), Always);
+      std::move(lazyScan));
+  updateRuntimeInfoForLazyScan(scan->details(), Always, onlyDetails);
   return Result::LazyResult{ad_utility::CachingTransformInputRange(
-      *scan, [this, scan](auto& table) mutable {
-        updateRuntimeInfoForLazyScan(scan->details(), IfDue);
+      *scan, [this, scan, onlyDetails](auto& table) mutable {
+        updateRuntimeInfoForLazyScan(scan->details(), IfDue, onlyDetails);
         return Result::IdTableVocabPair{std::move(table),
                                         LocalVocab{allocator()}};
       })};
@@ -1104,38 +913,30 @@ Result::LazyResult IndexScan::chunkedIndexScanWithRuntimeInfo(
 
 // _____________________________________________________________________________
 Result::LazyResult IndexScan::createPrefilteredIndexScanSide(
-    std::shared_ptr<SharedGeneratorState> innerState) {
+    std::shared_ptr<RuntimeJoinFilter> filter, bool onlyDetails) {
   using LoopControl = ad_utility::LoopControl<Result::IdTableVocabPair>;
-  using namespace std::chrono_literals;
   using enum RuntimeInformation::SendPriority;
 
   auto range = ad_utility::InputRangeFromLoopControlGet{
-      [this, state = std::move(innerState),
+      [this, filter = std::move(filter), onlyDetails,
        metadata = LazyScanMetadata{}]() mutable {
+        metadata.numBlocksAll_ = filter->numBlocksAll();
         // Handle UNDEF case using LoopControl pattern
-        if (state->hasUndef()) {
+        if (filter->hasUndef()) {
           return LoopControl::breakWithYieldAll(chunkedIndexScanWithRuntimeInfo(
-              state->metaBlocks_.sizeBlockMetadata_));
+              metadata.numBlocksAll_, onlyDetails));
         }
 
-        auto& pendingBlocks = state->pendingBlocks_;
-
-        while (pendingBlocks.empty()) {
-          // This generator also breaks when only the scan side is exhausted,
-          // as it represents the scan side!
-          if (state->status_ != SharedGeneratorState::Status::Running) {
-            metadata.numBlocksAll_ = state->metaBlocks_.sizeBlockMetadata_;
-            updateRuntimeInfoForLazyScan(metadata, Always);
-            return LoopControl::makeBreak();
-          }
-          state->fetch();
+        // This generator also ends when only the scan side is exhausted, as it
+        // represents the scan side.
+        auto pendingBlocks = filter->nextBlocksForScan();
+        if (pendingBlocks.empty()) {
+          updateRuntimeInfoForLazyScan(metadata, Always, onlyDetails);
+          return LoopControl::makeBreak();
         }
-        metadata.numBlocksAll_ = state->metaBlocks_.sizeBlockMetadata_;
-        updateRuntimeInfoForLazyScan(metadata, IfDue);
+        updateRuntimeInfoForLazyScan(metadata, IfDue, onlyDetails);
 
-        // We now have non-empty pending blocks
         auto scan = getLazyScan(std::move(pendingBlocks));
-        AD_CORRECTNESS_CHECK(pendingBlocks.empty());
 
         // Capture scan details by reference so we get the updated values
         const auto& scanDetails = scan.details();
@@ -1176,18 +977,44 @@ std::pair<Result::LazyResult, Result::LazyResult> IndexScan::prefilterTables(
                                   metaBlocks.value().sizeBlockMetadata_)};
   }
 
-  auto state = makeShared<SharedGeneratorState>(
-      SharedGeneratorState{std::move(input), joinColumn,
-                           std::move(metaBlocks.value()), filterJoinSide});
-  return {createPrefilteredJoinSide(state),
-          createPrefilteredIndexScanSide(state)};
+  auto filter = std::make_shared<RuntimeJoinFilter>(joinColumn, filterJoinSide);
+  filter->setInput(std::move(input));
+  AD_CORRECTNESS_CHECK(filter->tryAttachScan(std::move(metaBlocks.value())));
+  return {RuntimeJoinFilter::joinSide(filter),
+          createPrefilteredIndexScanSide(filter)};
 }
 
 // _____________________________________________________________________________
 std::shared_ptr<IndexScan> IndexScan::getIfSupportsPrefilteredJoin(
     const QueryExecutionTree& tree) {
   auto scan = std::dynamic_pointer_cast<IndexScan>(tree.getRootOperation());
-  return scan && scan->numVariables() > 0 ? scan : nullptr;
+  return scan && scan->numVariables() > 0 && !scan->runtimeJoinFilter_
+             ? scan
+             : nullptr;
+}
+
+// _____________________________________________________________________________
+std::optional<std::shared_ptr<QueryExecutionTree>>
+IndexScan::makeTreeWithRuntimeJoinFilter(
+    const Variable& variable,
+    const std::shared_ptr<RuntimeJoinFilter>& filter) const {
+  // The blocks can only be restricted by the first variable of the scan.
+  // Small scans are fully materialized by most joins, which ignores the
+  // filter, so don't bother.
+  if (numVariables_ == 0 || !getLimitOffset().isUnconstrained()) {
+    return std::nullopt;
+  }
+  const auto& firstVariable = *getPermutedTriple()[3 - numVariables_];
+  size_t minSize = getRuntimeParameter<
+      &RuntimeParameters::lazyIndexScanMaxSizeMaterialization_>();
+  if (!firstVariable.isVariable() || firstVariable.getVariable() != variable ||
+      sizeEstimate_ < minSize) {
+    return std::nullopt;
+  }
+  auto clone = cloneImpl();
+  static_cast<IndexScan&>(*clone).runtimeJoinFilter_ = filter;
+  return _executionContext->makeShared<QueryExecutionTree>(_executionContext,
+                                                           std::move(clone));
 }
 
 // _____________________________________________________________________________

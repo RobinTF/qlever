@@ -142,6 +142,11 @@ class JoinImpl : public Operation {
   std::unique_ptr<Operation> cloneWithNewChildren(
       qlm::vector<std::shared_ptr<QueryExecutionTree>> children) const override;
 
+  std::optional<std::shared_ptr<QueryExecutionTree>>
+  makeTreeWithRuntimeJoinFilter(
+      const Variable& variable,
+      const std::shared_ptr<RuntimeJoinFilter>& filter) const override;
+
  private:
   // A special implementation that is called when both children are
   // `IndexScan`s. Uses the lazy scans to only retrieve the subset of the

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "engine/operation/Operation.h"
+#include "engine/operation/RuntimeJoinFilter.h"
 #include "index/CompressedRelationReader.h"
 #include "index/DeltaTriples.h"
 #include "util/ContainersWithAllocator.h"
@@ -42,6 +43,10 @@ class IndexScan final : public Operation {
   size_t sizeEstimate_;
   bool sizeEstimateIsExact_;
   std::vector<float> multiplicity_;
+
+  // If set, the next lazy computation of this scan only reads the blocks that
+  // match the join side of this filter (see `RuntimeJoinFilter`).
+  std::shared_ptr<RuntimeJoinFilter> runtimeJoinFilter_;
 
   // Additional columns (e.g. patterns) that are being retrieved in addition to
   // the "ordinary" subjects, predicates, or objects, as well as the variables
@@ -207,27 +212,34 @@ class IndexScan final : public Operation {
   static std::shared_ptr<IndexScan> getIfSupportsPrefilteredJoin(
       const QueryExecutionTree& tree);
 
+  // Attach `filter` to a copy of this scan if `variable` is the variable the
+  // scan is sorted on (see `Operation::makeTreeWithRuntimeJoinFilter`).
+  std::optional<std::shared_ptr<QueryExecutionTree>>
+  makeTreeWithRuntimeJoinFilter(
+      const Variable& variable,
+      const std::shared_ptr<RuntimeJoinFilter>& filter) const override;
+
  private:
-  // Implementation detail that allows to consume a lazy range from two other
-  // cooperating ranges. Needs to be forward declared as it is used by
-  // several member functions below.
-  struct SharedGeneratorState;
-
-  // Helper function that creates a lazy range that re-yields the input
-  // wrapped by `innerState`.
-  static Result::LazyResult createPrefilteredJoinSide(
-      std::shared_ptr<SharedGeneratorState> innerState);
-
   // Helper function that creates a lazy range yielding prefiltered rows of
   // this index scan according to the block metadata, that match the tables
-  // yielded by the input wrapped by `innerState`.
+  // yielded by the join side of `filter` (to which this scan must be
+  // attached). If `onlyDetails` is true, only the block statistics of the
+  // runtime info are updated, because the rows and the time are tracked by
+  // `Operation::getResult`.
   Result::LazyResult createPrefilteredIndexScanSide(
-      std::shared_ptr<SharedGeneratorState> innerState);
+      std::shared_ptr<RuntimeJoinFilter> filter, bool onlyDetails = false);
 
   // Like `chunkedIndexScan`, but keep the runtime info up to date while the
   // result is consumed. `numBlocksAll` is the total number of blocks of the
-  // scan.
-  Result::LazyResult chunkedIndexScanWithRuntimeInfo(size_t numBlocksAll);
+  // scan. For `onlyDetails` see above.
+  Result::LazyResult chunkedIndexScanWithRuntimeInfo(size_t numBlocksAll,
+                                                     bool onlyDetails = false);
+
+  // Turn `lazyScan` into a `LazyResult` that keeps the runtime info up to date
+  // while it is consumed. For `onlyDetails` see above.
+  Result::LazyResult lazyScanWithRuntimeInfo(
+      CompressedRelationReader::IdTableGeneratorInputRange lazyScan,
+      bool onlyDetails);
 
   // TODO<joka921> Make the `getSizeEstimateBeforeLimit()` function `const` for
   // ALL the `Operations`.
@@ -296,9 +308,10 @@ class IndexScan final : public Operation {
 
   // Set the runtime info of the `scanTree` when it was lazily executed during a
   // join.
+  // If `onlyDetails` is true, don't touch the number of rows and the time.
   void updateRuntimeInfoForLazyScan(
       const CompressedRelationReader::LazyScanMetadata& metadata,
-      RuntimeInformation::SendPriority sendPriority);
+      RuntimeInformation::SendPriority sendPriority, bool onlyDetails = false);
 
   bool columnContainsOnlyKnowledgeGraphNodes(
       const Variable& variable) const override;

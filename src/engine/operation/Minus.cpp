@@ -57,6 +57,14 @@ Result Minus::computeResult(bool requestLaziness) {
   bool lazyJoinIsSupported = _matchedColumns.size() == 1;
 
   auto leftResult = _left->getResult(lazyJoinIsSupported);
+  // Restrict an `IndexScan` in the right child to the blocks that can match the
+  // left child.
+  if (lazyJoinIsSupported) {
+    auto leftJoinCol = _matchedColumns.at(0).at(0);
+    tryApplyRuntimeJoinFilter(
+        leftResult, leftJoinCol, _right,
+        _left->getVariableAndInfoByColumnIndex(leftJoinCol).first, false);
+  }
   auto rightResult = _right->getResult(lazyJoinIsSupported);
 
   if (!leftResult->isFullyMaterialized() ||
@@ -414,4 +422,14 @@ Minus::makeTreeWithStrippedColumns(const std::set<Variable>& variables) const {
       });
   return ad_utility::makeExecutionTree<Minus>(
       getExecutionContext(), std::move(left), std::move(right));
+}
+
+// _____________________________________________________________________________
+std::optional<std::shared_ptr<QueryExecutionTree>>
+Minus::makeTreeWithRuntimeJoinFilter(
+    const Variable& variable,
+    const std::shared_ptr<RuntimeJoinFilter>& filter) const {
+  // Only the rows of the left child determine which rows are in the result.
+  return pushDownRuntimeJoinFilterToChild(variable, filter,
+                                          {{_left, _right}, allocator()}, 0);
 }

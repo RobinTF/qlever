@@ -31,6 +31,7 @@
 
 // forward declaration needed to break dependencies
 class QueryExecutionTree;
+class RuntimeJoinFilter;
 class ExternalValues;
 namespace parsedQuery {
 struct Bind;
@@ -219,6 +220,32 @@ class Operation : public std::enable_shared_from_this<Operation> {
       const {
     return std::nullopt;
   }
+
+  // Return a copy of this operation with `filter` attached to an `IndexScan`
+  // in its subtree that is sorted on `variable`, or `std::nullopt` if that is
+  // not possible. The `IndexScan` then only reads the blocks that can match the
+  // join side of `filter` (see `RuntimeJoinFilter`). An operation may forward
+  // the `filter` to a child if removing the rows of the child whose `variable`
+  // doesn't match the join side only removes rows of its own result whose
+  // `variable` doesn't match the join side, and leaves the other rows
+  // unchanged. Call this via `tryMakeTreeWithRuntimeJoinFilter`, which checks
+  // the preconditions that hold for all operations. The default implementation
+  // doesn't forward the `filter`.
+  virtual std::optional<std::shared_ptr<QueryExecutionTree>>
+  makeTreeWithRuntimeJoinFilter(
+      [[maybe_unused]] const Variable& variable,
+      [[maybe_unused]] const std::shared_ptr<RuntimeJoinFilter>& filter) const {
+    return std::nullopt;
+  }
+
+  // Call `makeTreeWithRuntimeJoinFilter` on the root of `tree` if `tree` is
+  // sorted on `variable`, has no `LIMIT`/`OFFSET` and no hidden variables. The
+  // result has the same columns as `tree`, and its root doesn't store its
+  // result in the cache, because it is incomplete.
+  static std::optional<std::shared_ptr<QueryExecutionTree>>
+  tryMakeTreeWithRuntimeJoinFilter(
+      const QueryExecutionTree& tree, const Variable& variable,
+      const std::shared_ptr<RuntimeJoinFilter>& filter);
 
   // Get a unique, not ambiguous string representation for a subtree.
   // This should act like an ID for each subtree.
@@ -699,6 +726,29 @@ class Operation : public std::enable_shared_from_this<Operation> {
       const parsedQuery::Bind& bind,
       qlm::vector<std::shared_ptr<QueryExecutionTree>> children,
       size_t childIndex) const;
+
+  // Helper for implementing `makeTreeWithRuntimeJoinFilter`: Forward the
+  // `filter` to `children.at(childIndex)` and return `cloneWithNewChildren`
+  // of the result. The other `children` must be the unchanged children of this
+  // operation, in the order of `getChildren()`.
+  std::optional<std::shared_ptr<QueryExecutionTree>>
+  pushDownRuntimeJoinFilterToChild(
+      const Variable& variable,
+      const std::shared_ptr<RuntimeJoinFilter>& filter,
+      qlm::vector<std::shared_ptr<QueryExecutionTree>> children,
+      size_t childIndex) const;
+
+  // For the lazy join of `left` and `right` (a child of this operation) on
+  // `joinVariable`: Try to restrict an `IndexScan` in `right` to the blocks
+  // that match `left` (see `RuntimeJoinFilter`). On success, replace `right`
+  // by the restricted tree and a lazy `left` by the join side of the filter,
+  // and return true. Requires that `right` is not computed yet.
+  // For `filterJoinSide`, see `RuntimeJoinFilter`.
+  bool tryApplyRuntimeJoinFilter(std::shared_ptr<const Result>& left,
+                                 ColumnIndex leftJoinColumn,
+                                 std::shared_ptr<QueryExecutionTree>& right,
+                                 const Variable& joinVariable,
+                                 bool filterJoinSide);
 
   // Opt-in helper for implementing `makeTreeWithBindColumn`: Push the `bind`
   // into the first of the `children` that accepts it (see

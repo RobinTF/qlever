@@ -13,6 +13,7 @@
 #include "engine/QueryExecutionTree.h"
 #include "engine/SpatialJoinCachedIndex.h"
 #include "engine/VariableToColumnMap.h"
+#include "engine/operation/RuntimeJoinFilter.h"
 #include "global/RuntimeParameters.h"
 #include "parser/GraphPatternOperation.h"
 #include "util/Algorithm.h"
@@ -1064,6 +1065,98 @@ Operation::pushDownBindToChild(
   child = std::move(newChild.value());
   return _executionContext->makeShared<QueryExecutionTree>(
       _executionContext, cloneWithNewChildren(std::move(children)));
+}
+
+// _____________________________________________________________________________
+std::optional<std::shared_ptr<QueryExecutionTree>>
+Operation::tryMakeTreeWithRuntimeJoinFilter(
+    const QueryExecutionTree& tree, const Variable& variable,
+    const std::shared_ptr<RuntimeJoinFilter>& filter) {
+  const auto& root = *tree.getRootOperation();
+  // The scan that consumes the filter reads its blocks in the order of
+  // `variable`, so the subtree has to be sorted on it as well. Otherwise the
+  // join side would have to be buffered until the subtree is consumed.
+  auto column = tree.getVariableColumnOrNullopt(variable);
+  const auto& sortedOn = tree.resultSortedOn();
+  bool isSortedOnVariable = column.has_value() && !sortedOn.empty() &&
+                            sortedOn.front() == column.value();
+  // A `LIMIT` would select other rows from a restricted input. Hidden
+  // variables would become visible in the rebuilt operation.
+  bool hasHiddenVariables = root.getExternallyVisibleVariableColumns().size() !=
+                            root.getInternallyVisibleVariableColumns().size();
+  if (!isSortedOnVariable || !root.getLimitOffset().isUnconstrained() ||
+      hasHiddenVariables ||
+      root.precomputedResultBecauseSiblingOfService_.has_value()) {
+    return std::nullopt;
+  }
+  auto result = root.makeTreeWithRuntimeJoinFilter(variable, filter);
+  if (!result.has_value()) {
+    return std::nullopt;
+  }
+  AD_CORRECTNESS_CHECK(result.value()->getVariableColumns() ==
+                       tree.getVariableColumns());
+  result.value()->getRootOperation()->disableStoringInCache();
+  return result;
+}
+
+// _____________________________________________________________________________
+std::optional<std::shared_ptr<QueryExecutionTree>>
+Operation::pushDownRuntimeJoinFilterToChild(
+    const Variable& variable, const std::shared_ptr<RuntimeJoinFilter>& filter,
+    qlm::vector<std::shared_ptr<QueryExecutionTree>> children,
+    size_t childIndex) const {
+  auto& child = children.at(childIndex);
+  AD_CORRECTNESS_CHECK(child != nullptr);
+  auto newChild = tryMakeTreeWithRuntimeJoinFilter(*child, variable, filter);
+  if (!newChild.has_value()) {
+    return std::nullopt;
+  }
+  child = std::move(newChild.value());
+  auto result = _executionContext->makeShared<QueryExecutionTree>(
+      _executionContext, cloneWithNewChildren(std::move(children)));
+  // The rebuilt operation might order its columns differently (e.g. `Join`
+  // swaps its children depending on whether they are an `IndexScan`).
+  if (result->getVariableColumns() != getExternallyVisibleVariableColumns() ||
+      result->resultSortedOn() != getResultSortedOn()) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+// _____________________________________________________________________________
+bool Operation::tryApplyRuntimeJoinFilter(
+    std::shared_ptr<const Result>& left, ColumnIndex leftJoinColumn,
+    std::shared_ptr<QueryExecutionTree>& right, const Variable& joinVariable,
+    bool filterJoinSide) {
+  if (!getRuntimeParameter<&RuntimeParameters::runtimeJoinFilter_>()) {
+    return false;
+  }
+  auto filter =
+      std::make_shared<RuntimeJoinFilter>(leftJoinColumn, filterJoinSide);
+  auto newRight =
+      tryMakeTreeWithRuntimeJoinFilter(*right, joinVariable, filter);
+  if (!newRight.has_value()) {
+    return false;
+  }
+  if (left->isFullyMaterialized()) {
+    // The join uses `left` as it is.
+    filter->setInput(left);
+  } else {
+    auto sortedBy = left->sortedBy();
+    filter->setInput(std::move(left));
+    left = std::make_shared<const Result>(
+        RuntimeJoinFilter::joinSide(std::move(filter)), std::move(sortedBy));
+  }
+
+  // The new subtree replaces the old one also in the runtime information: its
+  // root takes over the runtime information of the old root, which the runtime
+  // information of this operation points to.
+  auto& oldRoot = *right->getRootOperation();
+  auto& newRoot = *newRight.value()->getRootOperation();
+  newRoot._runtimeInfo = oldRoot._runtimeInfo;
+  newRoot.createRuntimeInfoFromEstimates(oldRoot._rootRuntimeInfo);
+  right = std::move(newRight.value());
+  return true;
 }
 
 // _____________________________________________________________________________

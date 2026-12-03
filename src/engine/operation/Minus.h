@@ -135,6 +135,11 @@ class Minus : public Operation {
       qlm::vector<std::shared_ptr<QueryExecutionTree>> children) const override;
 
   std::optional<std::shared_ptr<QueryExecutionTree>>
+  makeTreeWithRuntimeJoinFilter(
+      const Variable& variable,
+      const std::shared_ptr<RuntimeJoinFilter>& filter) const override;
+
+  std::optional<std::shared_ptr<QueryExecutionTree>>
   makeTreeWithStrippedColumns(
       const std::set<Variable>& variables) const override;
 };

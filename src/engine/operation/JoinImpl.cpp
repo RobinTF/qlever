@@ -175,6 +175,12 @@ Result JoinImpl::computeResult(bool requestLaziness) {
         requestLaziness, std::move(leftRes), rightIndexScan);
   }
 
+  // Restrict an `IndexScan` in the right child to the blocks that can match the
+  // left child.
+  if (!rightResIfCached) {
+    tryApplyRuntimeJoinFilter(leftRes, leftJoinCol_, right_, joinVar_, true);
+  }
+
   std::shared_ptr<const Result> rightRes =
       rightResIfCached ? rightResIfCached : right_->getResult(true);
   checkCancellation();
@@ -865,4 +871,26 @@ std::unique_ptr<Operation> JoinImpl::cloneWithNewChildren(
   return std::make_unique<Join>(_executionContext, std::move(left),
                                 std::move(right), leftCol, rightCol,
                                 keepJoinColumn_);
+}
+
+// _____________________________________________________________________________
+std::optional<std::shared_ptr<QueryExecutionTree>>
+JoinImpl::makeTreeWithRuntimeJoinFilter(
+    const Variable& variable,
+    const std::shared_ptr<RuntimeJoinFilter>& filter) const {
+  // Restricting one child suffices: this join then restricts the other child
+  // itself (if it is lazy). Prefer the larger child.
+  qlm::vector<std::shared_ptr<QueryExecutionTree>> children{{left_, right_},
+                                                            allocator()};
+  std::array<size_t, 2> order{0, 1};
+  if (left_->getSizeEstimate() < right_->getSizeEstimate()) {
+    std::swap(order[0], order[1]);
+  }
+  for (size_t i : order) {
+    if (auto result =
+            pushDownRuntimeJoinFilterToChild(variable, filter, children, i)) {
+      return result;
+    }
+  }
+  return std::nullopt;
 }

@@ -68,6 +68,11 @@ class Filter : public Operation {
   std::unique_ptr<Operation> cloneWithNewChildren(
       qlm::vector<std::shared_ptr<QueryExecutionTree>> children) const override;
 
+  std::optional<std::shared_ptr<QueryExecutionTree>>
+  makeTreeWithRuntimeJoinFilter(
+      const Variable& variable,
+      const std::shared_ptr<RuntimeJoinFilter>& filter) const override;
+
  private:
   [[nodiscard]] bool isDeterministicImpl() const override;
 

@@ -314,3 +314,12 @@ Filter::makeTreeWithStrippedColumns(
       getExecutionContext(), requestedVariables, std::move(subtree),
       _expression);
 }
+
+// _____________________________________________________________________________
+std::optional<std::shared_ptr<QueryExecutionTree>>
+Filter::makeTreeWithRuntimeJoinFilter(
+    const Variable& variable,
+    const std::shared_ptr<RuntimeJoinFilter>& filter) const {
+  return pushDownRuntimeJoinFilterToChild(variable, filter,
+                                          {{_subtree}, allocator()}, 0);
+}
