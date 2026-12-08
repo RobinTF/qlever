@@ -175,16 +175,20 @@ struct ConnectedComponentPlanningInfo {
   // The number of nodes of the component. A node is a triple, or an operation
   // like a text search that the planner treats like a triple.
   size_t numNodes_ = 0;
-  // The number of connected subgraphs of the component, which decides between
-  // the two planners: the greedy one is used if this number exceeds the
-  // `budget_`. The counting stops early, so the value is at most `budget_ + 1`.
+  // The number of connected subgraphs of the component. If it exceeds the
+  // `budget_`, the greedy planner is used right away. The counting stops early,
+  // so the value is at most `budget_ + 1`.
   size_t numConnectedSubgraphs_ = 0;
-  // The value of the runtime parameter `query-planning-budget`.
+  // The value of the runtime parameter `query-planning-budget`, the maximum
+  // number of candidate plans of the dynamic programming planner.
   size_t budget_ = 0;
   // The number of candidate plans that the planner created for the joins of
   // the component, before the pruning that keeps only the cheapest plan per
   // set of nodes and sort order.
   size_t numCandidatePlans_ = 0;
+  // True iff the dynamic programming planner created more than `budget_`
+  // candidate plans, and the component was planned greedily instead.
+  bool dynamicProgrammingWasAborted_ = false;
 
   // Output as json, see `QueryPlanningInfo`.
   friend void to_json(nlohmann::ordered_json& j,

@@ -296,17 +296,17 @@ class MaterializedViewsPatternMatchingTest
 
 // _____________________________________________________________________________
 // Check that both the greedy and the DP query planner produce a query plan that
-// matches `matcher`. To test only the query plan of the dynamic programming
-// planner, pass `TestBothPlanners = false`.
+// matches `matcher`. The greedy planner is tested both directly and as the
+// fallback of an aborted DP planner. To test only the query plan of the dynamic
+// programming planner, pass `TestBothPlanners = false`.
 template <bool TestBothPlanners = true>
 inline void qpExpect(qlever::Qlever& qlv, std::string_view query,
                      ::testing::Matcher<const QueryExecutionTree&> matcher,
                      source_location sourceLocation = AD_CURRENT_SOURCE_LOC()) {
   auto trace = generateLocationTrace(sourceLocation);
-  static constexpr size_t kDpBudget = 1500;
-  auto budgets = TestBothPlanners ? std::vector<size_t>{1, kDpBudget}
-                                  : std::vector<size_t>{kDpBudget};
-  for (size_t budget : budgets) {
+  // Plan the `query` with the given `query-planning-budget`, check the plan,
+  // and return the information about the planning of each component.
+  auto planAndCheck = [&qlv, &query, &matcher](size_t budget) {
     auto cleanup =
         setRuntimeParameterForTest<&RuntimeParameters::queryPlanningBudget_>(
             budget);
@@ -316,6 +316,27 @@ inline void qpExpect(qlever::Qlever& qlv, std::string_view query,
     auto plannedQuery = qlv.parseAndPlanQuery(std::string{query});
     EXPECT_THAT(plannedQuery.queryExecutionTree(), matcher)
         << "budget = " << budget;
+    return plannedQuery.queryExecutionTree()
+        .getRootOperation()
+        ->getQueryPlanningInfo()
+        .queryPlanning;
+  };
+
+  auto info = planAndCheck(std::numeric_limits<size_t>::max());
+  if constexpr (TestBothPlanners) {
+    planAndCheck(1);
+    // Abort the DP planner for the component with the most candidate plans by
+    // using a budget that only its candidate plans exceed, not its connected
+    // subgraphs.
+    auto it = ql::ranges::max_element(
+        info, {}, &ConnectedComponentPlanningInfo::numCandidatePlans_);
+    if (it != info.end() &&
+        it->numCandidatePlans_ > it->numConnectedSubgraphs_) {
+      auto infoAfterAbort = planAndCheck(it->numConnectedSubgraphs_);
+      EXPECT_TRUE(ql::ranges::any_of(
+          infoAfterAbort,
+          &ConnectedComponentPlanningInfo::dynamicProgrammingWasAborted_));
+    }
   }
 };
 

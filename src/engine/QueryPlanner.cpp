@@ -1447,10 +1447,11 @@ SubtreePlan QueryPlanner::getTextLeafPlan(
 }
 
 // _____________________________________________________________________________
-SubtreePlanVec QueryPlanner::merge(
-    const SubtreePlanVec& a, const SubtreePlanVec& b,
-    const QueryPlanner::TripleGraph& tg,
-    const FiltersAndOptionalSubstitutes& filters) const {
+SubtreePlanVec QueryPlanner::merge(const SubtreePlanVec& a,
+                                   const SubtreePlanVec& b,
+                                   const QueryPlanner::TripleGraph& tg,
+                                   const FiltersAndOptionalSubstitutes& filters,
+                                   size_t maxNumCandidatePlans) const {
   // TODO: Add the following features:
   // If a join is supposed to happen, always check if it happens between
   // a scan with a relatively large result size
@@ -1463,6 +1464,9 @@ SubtreePlanVec QueryPlanner::merge(
                << b.size() << " plans...\n";
   for (const auto& ai : a) {
     for (const auto& bj : b) {
+      if (numCandidatePlans_ > maxNumCandidatePlans) {
+        return SubtreePlanVec{allocator()};
+      }
       auto newPlans = createJoinCandidates(ai, bj, tg);
       ql::ranges::move(createJoinsWithSubstitutes(ai, bj, filters),
                        std::back_inserter(newPlans));
@@ -1824,11 +1828,16 @@ size_t QueryPlanner::findUniqueNodeIds(const SubtreePlanVec& connectedComponent,
 }
 
 // _____________________________________________________________________________
-SubtreePlanVec QueryPlanner::runDynamicProgrammingOnConnectedComponent(
+std::optional<SubtreePlanVec>
+QueryPlanner::runDynamicProgrammingOnConnectedComponent(
     SubtreePlanVec connectedComponent,
     const FiltersAndOptionalSubstitutes& filters,
     const TextLimitVec& textLimits, const TripleGraph& tg,
-    ReplacementPlans&& replacementPlans) const {
+    ReplacementPlans&& replacementPlans, size_t budget) const {
+  // Saturate instead of overflowing for a huge `budget`.
+  const size_t maxNumCandidatePlans =
+      numCandidatePlans_ +
+      std::min(budget, std::numeric_limits<size_t>::max() - numCandidatePlans_);
   SubtreePlanMatrix dpTab{allocator()};
   // find the unique number of nodes in the current connected component
   // (there might be duplicates because we already have multiple candidates
@@ -1853,7 +1862,11 @@ SubtreePlanVec QueryPlanner::runDynamicProgrammingOnConnectedComponent(
     // Regular query planning round for connected component.
     for (size_t i = 1; i * 2 <= k; ++i) {
       checkCancellation();
-      auto newPlans = merge(dpTab[i - 1], dpTab[k - i - 1], tg, filters);
+      auto newPlans = merge(dpTab[i - 1], dpTab[k - i - 1], tg, filters,
+                            maxNumCandidatePlans);
+      if (numCandidatePlans_ > maxNumCandidatePlans) {
+        return std::nullopt;
+      }
       extendDpRow(newPlans);
     }
     // As we only passed in connected components, we expect the result to always
@@ -2032,6 +2045,36 @@ SubtreePlanVec QueryPlanner::runGreedyPlanningOnConnectedComponent(
 }
 
 // _____________________________________________________________________________
+SubtreePlanVec QueryPlanner::runGreedyPlanningWithReplacementPlans(
+    SubtreePlanVec connectedComponent,
+    const FiltersAndOptionalSubstitutes& filters,
+    const TextLimitVec& textLimits, const TripleGraph& tg,
+    ReplacementPlans applicableReplacementPlans,
+    bool hasApplicableReplacementPlans) const {
+  if (!hasApplicableReplacementPlans) {
+    return runGreedyPlanningOnConnectedComponent(
+        std::move(connectedComponent), filters, textLimits, tg,
+        std::move(applicableReplacementPlans));
+  }
+  // Plan once with a copy of the `connectedComponent` and without replacements
+  // to have a baseline plan. This plan may be better than the replacement if a
+  // certain sorting is required that the replacement doesn't provide.
+  auto result = runGreedyPlanningOnConnectedComponent(
+      connectedComponent, filters, textLimits, tg,
+      ReplacementPlans{allocator()});
+
+  // Then remove the plans for the nodes covered by replacement plans and
+  // insert the replacement plans.
+  prepareReplacementPlansForGreedyPlanner(applicableReplacementPlans,
+                                          connectedComponent);
+  ql::ranges::move(runGreedyPlanningOnConnectedComponent(
+                       std::move(connectedComponent), filters, textLimits, tg,
+                       std::move(applicableReplacementPlans)),
+                   std::back_inserter(result));
+  return result;
+}
+
+// _____________________________________________________________________________
 QueryPlanner::FiltersAndOptionalSubstitutes QueryPlanner::seedFilterSubstitutes(
     ql::span<const SparqlFilter> filters) {
   FiltersAndOptionalSubstitutes plans{allocator()};
@@ -2107,54 +2150,42 @@ SubtreePlanMatrix QueryPlanner::fillDpTab(const QueryPlanner::TripleGraph& tg,
     const size_t budget =
         getRuntimeParameter<&RuntimeParameters::queryPlanningBudget_>();
     size_t numConnectedSubgraphs = countSubgraphs(g, filters, budget);
-    bool useGreedyPlanning = numConnectedSubgraphs > budget;
     size_t numCandidatePlansBefore = numCandidatePlans_;
-    if (useGreedyPlanning) {
+    auto [applicableReplacementPlans, hasApplicableReplacementPlans] =
+        findApplicableReplacementPlans(replacementPlans, coveredNodes, false);
+
+    // Use the DP planner unless it creates more than `budget` candidate plans.
+    // Many connected subgraphs (e.g. a large star) mean many candidates, so
+    // this is checked upfront. Many sort orders per subgraph (e.g. a chain
+    // inside `GRAPH ?g`) only show while planning, then the DP planner gives
+    // up. Either way, the component is planned greedily.
+    std::optional<SubtreePlanVec> lastDpRow;
+    bool dynamicProgrammingWasAborted = false;
+    if (numConnectedSubgraphs <= budget) {
+      lastDpRow = runDynamicProgrammingOnConnectedComponent(
+          component, filtersAndOptSubstitutes, textLimitVec, tg,
+          ReplacementPlans{applicableReplacementPlans}, budget);
+      dynamicProgrammingWasAborted = !lastDpRow.has_value();
+    }
+    if (!lastDpRow.has_value()) {
       AD_LOG_INFO
           << "Using the greedy query planner for a large connected component"
           << std::endl;
+      makeReplacementPlansDisjoint(applicableReplacementPlans);
+      lastDpRow = runGreedyPlanningWithReplacementPlans(
+          std::move(component), filtersAndOptSubstitutes, textLimitVec, tg,
+          std::move(applicableReplacementPlans), hasApplicableReplacementPlans);
     }
 
-    auto [applicableReplacementPlans, hasApplicableReplacementPlans] =
-        findApplicableReplacementPlans(replacementPlans, coveredNodes,
-                                       useGreedyPlanning);
-
-    auto impl = useGreedyPlanning
-                    ? &QueryPlanner::runGreedyPlanningOnConnectedComponent
-                    : &QueryPlanner::runDynamicProgrammingOnConnectedComponent;
-
-    SubtreePlanVec lastDpRow{allocator()};
-
-    auto addCandidates = [&lastDpRow](SubtreePlanVec candidates) {
-      std::move(candidates.begin(), candidates.end(),
-                std::back_inserter(lastDpRow));
-    };
-
-    // Greedy planning needs special logic to properly handle replacement plans.
-    if (useGreedyPlanning && hasApplicableReplacementPlans) {
-      // Plan once with a copy of `components` and without replacements to have
-      // a baseline plan. This plan may be better than the replacement if a
-      // certain sorting is required that the replacement doesn't provide.
-      addCandidates(std::invoke(impl, this, component, filtersAndOptSubstitutes,
-                                textLimitVec, tg,
-                                ReplacementPlans{allocator()}));
-
-      // Then remove the plans for the nodes covered by replacement plans and
-      // insert the replacement plans.
-      prepareReplacementPlansForGreedyPlanner(applicableReplacementPlans,
-                                              component);
-    }
-
-    addCandidates(std::invoke(impl, this, std::move(component),
-                              filtersAndOptSubstitutes, textLimitVec, tg,
-                              std::move(applicableReplacementPlans)));
     planningInfo_.push_back(ConnectedComponentPlanningInfo{
-        useGreedyPlanning ? PlanningAlgorithm::GREEDY
-                          : PlanningAlgorithm::DYNAMIC_PROGRAMMING,
+        dynamicProgrammingWasAborted || numConnectedSubgraphs > budget
+            ? PlanningAlgorithm::GREEDY
+            : PlanningAlgorithm::DYNAMIC_PROGRAMMING,
         static_cast<size_t>(absl::popcount(coveredNodes)),
         numConnectedSubgraphs, budget,
-        numCandidatePlans_ - numCandidatePlansBefore});
-    lastDpRowFromComponents.push_back(std::move(lastDpRow));
+        numCandidatePlans_ - numCandidatePlansBefore,
+        dynamicProgrammingWasAborted});
+    lastDpRowFromComponents.push_back(std::move(lastDpRow.value()));
     checkCancellation();
   }
   size_t numConnectedComponents = lastDpRowFromComponents.size();
@@ -3992,24 +4023,29 @@ QueryPlanner::findApplicableReplacementPlans(
     applicableReplacementPlans.push_back(std::move(applicable));
   }
 
-  // Filter the plans to be disjunctive for greedy planning. This is done in
-  // reversed order of the number of triples they cover, s.t. plans covering
-  // more triples are preferred over smaller ones.
   if (useGreedyPlanning) {
-    uint64_t nodesCoveredByReplacementPlans = 0;
-    for (auto& plans : applicableReplacementPlans | ql::views::reverse) {
-      ql::erase_if(plans, [&](SubtreePlan& plan) {
-        // Only plans that are kept may block later plans.
-        if (plan._idsOfIncludedNodes & nodesCoveredByReplacementPlans) {
-          return true;
-        }
-        nodesCoveredByReplacementPlans |= plan._idsOfIncludedNodes;
-        return false;
-      });
-    }
+    makeReplacementPlansDisjoint(applicableReplacementPlans);
   }
 
   return {std::move(applicableReplacementPlans), hasApplicableReplacementPlans};
+}
+
+// _____________________________________________________________________________
+void QueryPlanner::makeReplacementPlansDisjoint(
+    ReplacementPlans& replacementPlans) {
+  // The plans are traversed in reversed order of the number of triples they
+  // cover, s.t. plans covering more triples are preferred over smaller ones.
+  uint64_t nodesCoveredByReplacementPlans = 0;
+  for (auto& plans : replacementPlans | ql::views::reverse) {
+    ql::erase_if(plans, [&](SubtreePlan& plan) {
+      // Only plans that are kept may block later plans.
+      if (plan._idsOfIncludedNodes & nodesCoveredByReplacementPlans) {
+        return true;
+      }
+      nodesCoveredByReplacementPlans |= plan._idsOfIncludedNodes;
+      return false;
+    });
+  }
 }
 
 // _______________________________________________________________

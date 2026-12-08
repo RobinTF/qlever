@@ -16,6 +16,8 @@
 #include <gtest/gtest_prod.h>
 
 #include <boost/optional.hpp>
+#include <limits>
+#include <optional>
 #include <vector>
 
 #include "backports/span.h"
@@ -481,11 +483,13 @@ class QueryPlanner {
    * joins.
    * @return A new row for the dp table that contains plans created by joining
    * the result of a plan in a and a plan in b, also via the substitutes of
-   * the `filters` (see `createJoinsWithSubstitutes`).
+   * the `filters` (see `createJoinsWithSubstitutes`). If `numCandidatePlans_`
+   * exceeds `maxNumCandidatePlans`, stop early and return an incomplete row.
    */
-  SubtreePlanVec merge(const SubtreePlanVec& a, const SubtreePlanVec& b,
-                       const TripleGraph& tg,
-                       const FiltersAndOptionalSubstitutes& filters) const;
+  SubtreePlanVec merge(
+      const SubtreePlanVec& a, const SubtreePlanVec& b, const TripleGraph& tg,
+      const FiltersAndOptionalSubstitutes& filters,
+      size_t maxNumCandidatePlans = std::numeric_limits<size_t>::max()) const;
 
   // Create `SubtreePlan`s that join `a` and `b` together. The columns are
   // computed automatically.
@@ -720,12 +724,13 @@ class QueryPlanner {
 
   // Internal subroutine of `fillDpTab` that  only works on a single connected
   // component of the input. Throws if the subtrees in the `connectedComponent`
-  // are not in fact connected (via their variables).
-  SubtreePlanVec runDynamicProgrammingOnConnectedComponent(
+  // are not in fact connected (via their variables). Return `std::nullopt` if
+  // more than `budget` candidate plans are created.
+  std::optional<SubtreePlanVec> runDynamicProgrammingOnConnectedComponent(
       SubtreePlanVec connectedComponent,
       const FiltersAndOptionalSubstitutes& filters,
       const TextLimitVec& textLimits, const TripleGraph& tg,
-      ReplacementPlans&& replacementPlans) const;
+      ReplacementPlans&& replacementPlans, size_t budget) const;
 
   // Same as `runDynamicProgrammingOnConnectedComponent`, but uses a greedy
   // algorithm that always greedily chooses the smallest result of the possible
@@ -736,10 +741,21 @@ class QueryPlanner {
       const TextLimitVec& textLimits, const TripleGraph& tg,
       ReplacementPlans&& replacementPlans) const;
 
-  // Return the number of connected subgraphs is the `graph`, or `budget + 1`,
-  // if the number of subgraphs is `> budget`. This is used to analyze the
-  // complexity of the query graph and to choose between the DP and the greedy
-  // query planner see above.
+  // Run `runGreedyPlanningOnConnectedComponent` with the
+  // `applicableReplacementPlans` (see `findApplicableReplacementPlans`). If
+  // there are any, additionally plan once without them, and return the plans of
+  // both runs.
+  SubtreePlanVec runGreedyPlanningWithReplacementPlans(
+      SubtreePlanVec connectedComponent,
+      const FiltersAndOptionalSubstitutes& filters,
+      const TextLimitVec& textLimits, const TripleGraph& tg,
+      ReplacementPlans applicableReplacementPlans,
+      bool hasApplicableReplacementPlans) const;
+
+  // Return the number of connected subgraphs in the `graph`, or `budget + 1`,
+  // if the number of subgraphs is `> budget`. The DP query planner creates at
+  // least one candidate plan per connected subgraph, so if this exceeds the
+  // `query-planning-budget`, the DP planner is skipped right away.
   // Note: We also need the added filters, because they behave like additional
   // graph nodes wrt the performance of the DP based query planner.
   size_t countSubgraphs(std::vector<const SubtreePlan*> graph,
@@ -929,6 +945,10 @@ class QueryPlanner {
       bool useGreedyPlanning);
   FRIEND_TEST(MaterializedViewsGreedyPlanningTest,
               findApplicableReplacementPlansGreedyOverlap);
+
+  // Remove replacement plans that overlap with another replacement plan that
+  // covers more nodes, as required by the greedy planner.
+  static void makeReplacementPlansDisjoint(ReplacementPlans& replacementPlans);
 
   // Helper for `fillDpTab` that inserts replacement plans into a connected
   // component for greedy query planning. The `IndexScan` plans for triples

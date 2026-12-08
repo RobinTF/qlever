@@ -120,7 +120,10 @@ struct RuntimeParameters {
       false, "group-by-disable-index-scan-optimizations"};
   SizeT serviceMaxValueRows_{10'000, "service-max-value-rows"};
   SizeT serviceMaxRedirects_{1, "service-max-redirects"};
-  SizeT queryPlanningBudget_{1500, "query-planning-budget"};
+  // The maximum number of candidate plans that the dynamic programming query
+  // planner may create for a connected component. If it would create more, the
+  // component is planned greedily instead. `0` means always plan greedily.
+  SizeT queryPlanningBudget_{50'000, "query-planning-budget"};
   Bool throwOnUnboundVariables_{false, "throw-on-unbound-variables"};
 
   // Control up until which size lazy results should be cached. Caching

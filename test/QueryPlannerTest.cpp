@@ -3534,7 +3534,7 @@ TEST(QueryPlanner, testDistributiveJoinInUnion) {
       "  <Q11629> <P279>/(<P279>*|<P31>*) | <P31>/(<P279>*|<P31>*) ?type .\n"
       "}";
 
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       std::move(query),
       h::Union(
           h::Union(
@@ -3567,12 +3567,12 @@ TEST(QueryPlanner, testDistributiveJoinInUnion) {
                   h::IndexScanFromStrings(
                       "?_QLever_internal_variable_qp_11", "<P31>",
                       "?_QLever_internal_variable_qp_12")))),
-      qec, {4, 16, 64'000'000});
+      qec);
 
   TransitivePathSide left3{std::nullopt, 0, Variable("?s"), 0};
   TransitivePathSide right2{std::nullopt, 1, Variable("?y"), 1};
 
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       "SELECT * WHERE { ?s <P31> ?o . { ?s <P279>+ ?y } UNION { VALUES ?x { 1 "
       "} }}",
       h::Union(
@@ -3584,9 +3584,9 @@ TEST(QueryPlanner, testDistributiveJoinInUnion) {
                                 "?_QLever_internal_variable_qp_1")),
           h::CartesianProductJoin(h::IndexScanFromStrings("?s", "<P31>", "?o"),
                                   h::ValuesClause("VALUES (?x) { (1) }"))),
-      qec, {4, 16, 64'000'000});
+      qec);
 
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       "SELECT * WHERE { { VALUES ?x { 1 } } UNION { ?s <P279>+ ?y } . "
       "?s <P31> ?o }",
       h::Union(
@@ -3598,18 +3598,18 @@ TEST(QueryPlanner, testDistributiveJoinInUnion) {
                             h::IndexScanFromStrings(
                                 "?_QLever_internal_variable_qp_0", "<P279>",
                                 "?_QLever_internal_variable_qp_1"))),
-      qec, {4, 16, 64'000'000});
+      qec);
 
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       "SELECT * WHERE { ?x <P31> ?o ."
       "{ VALUES ?x { 1 } } UNION { VALUES ?x { 2 } }}",
       h::Union(h::Join(h::Sort(h::ValuesClause("VALUES (?x) { (1) }")),
                        h::IndexScanFromStrings("?x", "<P31>", "?o")),
                h::Join(h::Sort(h::ValuesClause("VALUES (?x) { (2) }")),
                        h::IndexScanFromStrings("?x", "<P31>", "?o"))),
-      qec, {4, 16, 64'000'000});
+      qec);
 
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       "SELECT * WHERE { ?x <P31> ?o . "
       "{ { VALUES ?x { 1 } } UNION { VALUES ?x { 2 } } } "
       "UNION "
@@ -3622,7 +3622,7 @@ TEST(QueryPlanner, testDistributiveJoinInUnion) {
                                 h::IndexScanFromStrings("?x", "<P31>", "?o")),
                         h::Join(h::Sort(h::ValuesClause("VALUES (?x) { (4) }")),
                                 h::IndexScanFromStrings("?x", "<P31>", "?o")))),
-      qec, {4, 16, 64'000'000});
+      qec);
 }
 
 // _____________________________________________________________________________
@@ -3636,14 +3636,14 @@ TEST(QueryPlanner, testDistributiveJoinInUnionWithMultipleJoinColumns) {
   // with the `?s <P31> ?o` triple, so the join has two join columns. The
   // optimization previously only handled a single join column.
   auto scan = h::IndexScanFromStrings("?s", "<P31>", "?o");
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       "SELECT * WHERE { ?s <P31> ?o . "
       "{ ?s <P279> ?o } UNION { ?s <P280> ?o } }",
       h::Union(h::MultiColumnJoin(
                    scan, h::IndexScanFromStrings("?s", "<P279>", "?o")),
                h::MultiColumnJoin(
                    scan, h::IndexScanFromStrings("?s", "<P280>", "?o"))),
-      ad_utility::testing::getQec(), {4, 16, 64'000'000});
+      ad_utility::testing::getQec());
 }
 
 // _____________________________________________________________________________
@@ -3813,7 +3813,7 @@ TEST(QueryPlanner, testDistributiveJoinInUnionRecursive) {
       "  ?type .\n"
       "}";
 
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       std::move(query),
       h::Union(
           h::transitivePath(
@@ -3859,7 +3859,7 @@ TEST(QueryPlanner, testDistributiveJoinInUnionRecursive) {
                   h::IndexScanFromStrings(
                       "?_QLever_internal_variable_qp_11", "<P31>",
                       "?_QLever_internal_variable_qp_13"))))),
-      qec, {4, 16, 64'000'000});
+      qec);
 }
 
 // _____________________________________________________________________________
@@ -3988,23 +3988,20 @@ TEST(QueryPlanner, PropertyPathWithGraphVariable) {
                                std::numeric_limits<size_t>::max(),
                                startMatchers..., labelScan);
     };
-    std::vector<size_t> dpBudgets{4, 16, 64'000'000};
     std::vector<size_t> greedyBudgets{0, 1};
 
     std::string query =
         "SELECT * WHERE { GRAPH ?g { ?a <label>+ ?b . ?a <is-a> ?c } }";
     auto isAScan = h::IndexScanFromStrings("?a", "<is-a>", "?c", {}, NamedTag{},
                                            {Variable{"?g"}}, {3});
-    h::expectWithGivenBudgets(query, completeHull(1, isAScan), std::nullopt,
-                              dpBudgets);
+    h::expectDynamicProgramming(query, completeHull(1, isAScan), std::nullopt);
     h::expectWithGivenBudgets(
         query, h::MultiColumnJoin(h::Sort(isAScan), h::Sort(completeHull(1))),
         std::nullopt, greedyBudgets);
     // Verify query planning also works when ?g is the first variable.
     query = "SELECT * { VALUES (?g ?a) { (1 1) } GRAPH ?g { ?a <label>+ ?b } }";
     auto values = h::ValuesClause("VALUES (?g\t?a) { (1 1) }");
-    h::expectWithGivenBudgets(query, completeHull(1, values), std::nullopt,
-                              dpBudgets);
+    h::expectDynamicProgramming(query, completeHull(1, values), std::nullopt);
     h::expectWithGivenBudgets(
         query, h::MultiColumnJoin(h::Sort(values), h::Sort(completeHull(1))),
         std::nullopt, greedyBudgets);
@@ -4021,7 +4018,7 @@ TEST(QueryPlanner, PropertyPathWithGraphVariable) {
                               "?_QLever_internal_variable_qp_1", {}, NamedTag{},
                               {Variable{"?g"}}, {3}))));
 
-    h::expectWithGivenBudgets(
+    h::expectDynamicProgramming(
         "SELECT * WHERE { GRAPH ?g { ?a <label>+ ?b . VALUES ?a { UNDEF } } }",
         h::transitivePath(left, right, 1, std::numeric_limits<size_t>::max(),
                           h::ValuesClause("VALUES (?a) { (UNDEF) }"),
@@ -4030,8 +4027,8 @@ TEST(QueryPlanner, PropertyPathWithGraphVariable) {
                               "?_QLever_internal_variable_qp_0", "<label>",
                               "?_QLever_internal_variable_qp_1", {}, NamedTag{},
                               {Variable{"?g"}}, {3}))),
-        std::nullopt, {4, 16, 64'000'000});
-    h::expectWithGivenBudgets(
+        std::nullopt);
+    h::expectDynamicProgramming(
         "SELECT * WHERE { GRAPH ?g { ?a <label>+ ?b . VALUES ?a { 1 } } }",
         h::transitivePath(left, right, 1, std::numeric_limits<size_t>::max(),
                           h::ValuesClause("VALUES (?a) { (1) }"),
@@ -4040,7 +4037,7 @@ TEST(QueryPlanner, PropertyPathWithGraphVariable) {
                               "?_QLever_internal_variable_qp_0", "<label>",
                               "?_QLever_internal_variable_qp_1", {}, NamedTag{},
                               {Variable{"?g"}}, {3}))),
-        std::nullopt, {4, 16, 64'000'000});
+        std::nullopt);
 
     // Verify undef value is joined to graph
     auto allEntities = h::EmptyPath(
@@ -4050,16 +4047,16 @@ TEST(QueryPlanner, PropertyPathWithGraphVariable) {
                            "VALUES ?a { ", value, " } } }");
       auto values =
           h::ValuesClause(absl::StrCat("VALUES (?a) { (", value, ") }"));
-      h::expectWithGivenBudgets(
+      h::expectDynamicProgramming(
           query,
           completeHull(0, h::EmptyPath(Variable{"?a"}, Variable{"?g"}, values)),
-          std::nullopt, dpBudgets);
+          std::nullopt);
       h::expectWithGivenBudgets(
           query, h::Join(h::Sort(values), completeHull(0, allEntities)),
           std::nullopt, greedyBudgets);
     }
 
-    h::expectWithGivenBudgets(
+    h::expectDynamicProgramming(
         "SELECT * { VALUES (?g ?a) { (1 1) } GRAPH ?g { ?a <label>* ?b } }",
         h::transitivePath(
             left, right, 0, std::numeric_limits<size_t>::max(),
@@ -4072,7 +4069,7 @@ TEST(QueryPlanner, PropertyPathWithGraphVariable) {
                 "?_QLever_internal_variable_qp_0", "<label>",
                 "?_QLever_internal_variable_qp_1", {}, NamedTag{},
                 {Variable{"?g"}}, {3}))),
-        std::nullopt, {4, 16, 64'000'000});
+        std::nullopt);
 
     TransitivePathSide left2{std::nullopt, 0, Var{"?g"}, 0};
     h::expect(
@@ -4454,7 +4451,7 @@ TEST(QueryPlanner, bindTransitivePathWithGraphTwice) {
       "<1> <a> <1> .  <1> <a> <2> . <1> <a> <3> .  <1> <a> <4> .  <1> <b> <2>");
   TransitivePathSide left{std::nullopt, 0, Variable{"?s"}, 0};
   TransitivePathSide right1{std::nullopt, 1, Variable{"?o"}, 1};
-  h::expectWithGivenBudgets(
+  h::expectDynamicProgramming(
       "SELECT * { GRAPH ?g { ?s <a>+ ?o } ?s <b> ?s2 . ?g <b> ?g2 }",
       h::Join(h::Sort(h::transitivePath(
                   left, right1, 1, std::numeric_limits<size_t>::max(),
@@ -4465,8 +4462,8 @@ TEST(QueryPlanner, bindTransitivePathWithGraphTwice) {
                       "?_QLever_internal_variable_qp_1", {}, NamedTag{},
                       {Variable{"?g"}}, {3})))),
               h::IndexScanFromStrings("?g", "<b>", "?g2")),
-      qec, {16, 64'000'000});
-  h::expectWithGivenBudgets(
+      qec);
+  h::expectDynamicProgramming(
       "SELECT * { GRAPH ?g { ?s <a>* ?o } ?s <b> ?s2 . ?g <b> ?g2 }",
       h::Join(h::Sort(h::transitivePath(
                   left, right1, 0, std::numeric_limits<size_t>::max(),
@@ -4480,7 +4477,7 @@ TEST(QueryPlanner, bindTransitivePathWithGraphTwice) {
                       "?_QLever_internal_variable_qp_1", {}, NamedTag{},
                       {Variable{"?g"}}, {3})))),
               h::IndexScanFromStrings("?g", "<b>", "?g2")),
-      qec, {16, 64'000'000});
+      qec);
   // This tests double binding (both columns at once).
   h::expect(
       "SELECT * { GRAPH ?g { ?s <a>+ ?o } ?s <b> ?o }",
@@ -4803,6 +4800,76 @@ TEST(QueryPlanner, planningInfo) {
   EXPECT_EQ(info[1].numConnectedSubgraphs_, 2u);
   EXPECT_EQ(info[1].budget_, 1u);
   EXPECT_GT(info[1].numCandidatePlans_, 0u);
+  EXPECT_FALSE(info[1].dynamicProgrammingWasAborted_);
+}
+
+// Test that the dynamic programming planner falls back to the greedy planner if
+// it creates more candidate plans than the `query-planning-budget`.
+TEST(QueryPlanner, dynamicProgrammingFallsBackToGreedy) {
+  auto planningInfo = [](std::string query) {
+    QueryPlanner qp = makeQueryPlanner();
+    ParsedQuery pq = parseQuery(std::move(query));
+    qp.createExecutionTree(pq);
+    return qp.planningInfo();
+  };
+  const std::string query =
+      "SELECT * { GRAPH ?g { ?x <p> ?y . ?y <q> ?z . ?z <r> ?w } }";
+
+  // With the default budget, the dynamic programming planner is used.
+  auto info = planningInfo(query);
+  ASSERT_EQ(info.size(), 2u);
+  ql::ranges::sort(info, {}, &ConnectedComponentPlanningInfo::numNodes_);
+  EXPECT_EQ(info[1].algorithm_, PlanningAlgorithm::DYNAMIC_PROGRAMMING);
+  EXPECT_FALSE(info[1].dynamicProgrammingWasAborted_);
+  // Inside `GRAPH ?g`, the three triples form a clique with seven connected
+  // subgraphs, but the DP planner creates more candidate plans than that.
+  size_t numConnectedSubgraphs = info[1].numConnectedSubgraphs_;
+  EXPECT_EQ(numConnectedSubgraphs, 7u);
+  size_t numCandidatePlansDp = info[1].numCandidatePlans_;
+  EXPECT_GT(numCandidatePlansDp, numConnectedSubgraphs);
+
+  // A budget that exactly suffices still uses the dynamic programming planner.
+  {
+    auto cleanup =
+        setRuntimeParameterForTest<&RuntimeParameters::queryPlanningBudget_>(
+            numCandidatePlansDp);
+    info = planningInfo(query);
+    ql::ranges::sort(info, {}, &ConnectedComponentPlanningInfo::numNodes_);
+    EXPECT_EQ(info[1].algorithm_, PlanningAlgorithm::DYNAMIC_PROGRAMMING);
+    EXPECT_FALSE(info[1].dynamicProgrammingWasAborted_);
+    EXPECT_EQ(info[1].numCandidatePlans_, numCandidatePlansDp);
+  }
+
+  // With a budget that the number of connected subgraphs does not exceed, but
+  // the number of candidate plans does, the dynamic programming gives up and
+  // the component is planned greedily. The candidate plans of both planners
+  // are counted.
+  auto cleanup =
+      setRuntimeParameterForTest<&RuntimeParameters::queryPlanningBudget_>(
+          numConnectedSubgraphs);
+  info = planningInfo(query);
+  ASSERT_EQ(info.size(), 2u);
+  ql::ranges::sort(info, {}, &ConnectedComponentPlanningInfo::numNodes_);
+  EXPECT_EQ(info[1].algorithm_, PlanningAlgorithm::GREEDY);
+  EXPECT_TRUE(info[1].dynamicProgrammingWasAborted_);
+  EXPECT_EQ(info[1].numNodes_, 3u);
+  EXPECT_EQ(info[1].numConnectedSubgraphs_, numConnectedSubgraphs);
+  EXPECT_GT(info[1].numCandidatePlans_, 1u);
+
+  // The enclosing group consists only of the `GRAPH` clause, it needs no joins
+  // and is therefore not affected.
+  EXPECT_EQ(info[0].algorithm_, PlanningAlgorithm::DYNAMIC_PROGRAMMING);
+  EXPECT_FALSE(info[0].dynamicProgrammingWasAborted_);
+  EXPECT_EQ(info[0].numCandidatePlans_, 0u);
+
+  // The greedy plan joins all three triples.
+  QueryPlanner qp = makeQueryPlanner();
+  ParsedQuery pq = parseQuery(query);
+  auto qet = qp.createExecutionTree(pq);
+  for (std::string var : {"?g", "?x", "?y", "?z", "?w"}) {
+    EXPECT_TRUE(qet->getVariableColumnOrNullopt(Variable{var}).has_value())
+        << var;
+  }
 }
 
 // Test that the operations and execution trees that the query planner creates

@@ -243,7 +243,8 @@ void to_json(nlohmann::ordered_json& j,
       {"num_nodes", info.numNodes_},
       {"num_connected_subgraphs", info.numConnectedSubgraphs_},
       {"budget", info.budget_},
-      {"num_candidate_plans", info.numCandidatePlans_}};
+      {"num_candidate_plans", info.numCandidatePlans_},
+      {"dynamic_programming_was_aborted", info.dynamicProgrammingWasAborted_}};
 }
 
 // __________________________________________________________________________

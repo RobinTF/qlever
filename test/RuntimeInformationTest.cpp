@@ -278,21 +278,27 @@ TEST(RuntimeInformation, queryPlanningInfoToJson) {
             nlohmann::ordered_json::parse(
                 R"({"time_query_planning": 0, "query_planning": []})"));
 
-  // With two connected components, one planned with dynamic programming and one
-  // greedily.
+  // With three connected components, one planned with dynamic programming, one
+  // greedily, and one greedily after the dynamic programming gave up.
   qpi.timeQueryPlanning = std::chrono::milliseconds{12};
   qpi.queryPlanning.push_back(
-      {PlanningAlgorithm::DYNAMIC_PROGRAMMING, 3, 6, 1500, 42});
-  qpi.queryPlanning.push_back({PlanningAlgorithm::GREEDY, 20, 1501, 1500, 380});
+      {PlanningAlgorithm::DYNAMIC_PROGRAMMING, 3, 6, 50000, 42});
+  qpi.queryPlanning.push_back(
+      {PlanningAlgorithm::GREEDY, 20, 50001, 50000, 380});
+  qpi.queryPlanning.push_back(
+      {PlanningAlgorithm::GREEDY, 9, 511, 50000, 50001, true});
   auto expected = nlohmann::ordered_json::parse(R"({
     "time_query_planning": 12,
     "query_planning": [
       {"algorithm": "dynamic-programming", "num_nodes": 3,
-       "num_connected_subgraphs": 6, "budget": 1500,
-       "num_candidate_plans": 42},
+       "num_connected_subgraphs": 6, "budget": 50000,
+       "num_candidate_plans": 42, "dynamic_programming_was_aborted": false},
       {"algorithm": "greedy", "num_nodes": 20,
-       "num_connected_subgraphs": 1501, "budget": 1500,
-       "num_candidate_plans": 380}
+       "num_connected_subgraphs": 50001, "budget": 50000,
+       "num_candidate_plans": 380, "dynamic_programming_was_aborted": false},
+      {"algorithm": "greedy", "num_nodes": 9,
+       "num_connected_subgraphs": 511, "budget": 50000,
+       "num_candidate_plans": 50001, "dynamic_programming_was_aborted": true}
     ]
   })");
   EXPECT_EQ(nlohmann::ordered_json(qpi), expected);
